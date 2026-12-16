@@ -1,0 +1,244 @@
+use anyhow::{Context, Result};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+pub const DEFAULT_COLOR: [u8; 4] = [255, 59, 48, 255];
+pub const DEFAULT_STROKE: f32 = 4.0;
+pub const DEFAULT_FONT_SIZE: f32 = 24.0;
+
+pub const COLOR_PALETTE: &[([u8; 4], &str)] = &[
+    ([255, 59, 48, 255], "Red"),
+    ([240, 138, 116, 255], "Coral"),
+    ([255, 214, 10, 255], "Amber"),
+    ([48, 209, 88, 255], "Emerald"),
+    ([79, 209, 197, 255], "Teal"),
+    ([10, 132, 255, 255], "Cobalt"),
+    ([20, 24, 31, 255], "Charcoal"),
+    ([255, 255, 255, 255], "White"),
+];
+
+pub const AUDIO_MODES: &[(&str, &str)] = &[
+    ("none", "Off"),
+    ("microphone", "Microphone"),
+    ("system", "System audio"),
+    ("both", "Mic + System"),
+];
+
+pub const FPS_CHOICES: &[u32] = &[15, 24, 30, 60];
+pub const DELAY_CHOICES: &[u32] = &[0, 3, 5];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub screenshots_dir: PathBuf,
+    pub recordings_dir: PathBuf,
+    pub fps: u32,
+    pub audio: String,
+    pub capture_delay_secs: u32,
+    pub default_color: [u8; 4],
+    pub default_stroke: f32,
+    pub default_font_size: f32,
+    pub text_backdrop: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            screenshots_dir: default_screenshots_dir(),
+            recordings_dir: default_recordings_dir(),
+            fps: 30,
+            audio: "none".to_string(),
+            capture_delay_secs: 0,
+            default_color: DEFAULT_COLOR,
+            default_stroke: DEFAULT_STROKE,
+            default_font_size: DEFAULT_FONT_SIZE,
+            text_backdrop: true,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        let path = settings_file_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut loaded: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if !FPS_CHOICES.contains(&loaded.fps) {
+            loaded.fps = 30;
+        }
+        if !AUDIO_MODES.iter().any(|(key, _)| *key == loaded.audio) {
+            loaded.audio = "none".to_string();
+        }
+        if !DELAY_CHOICES.contains(&loaded.capture_delay_secs) {
+            loaded.capture_delay_secs = 0;
+        }
+        loaded.default_stroke = loaded.default_stroke.clamp(1.0, 24.0);
+        loaded.default_font_size = loaded.default_font_size.clamp(12.0, 96.0);
+        loaded
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = settings_file_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create settings directory {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, body)?;
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&temp, &path)
+            .with_context(|| format!("save settings to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Shutterpane");
+    }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("shutterpane");
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".config").join("shutterpane");
+    }
+    PathBuf::from(".shutterpane")
+}
+
+pub fn settings_file_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+pub fn default_screenshots_dir() -> PathBuf {
+    if let Some(home) = home_dir() {
+        for candidate in [
+            home.join("OneDrive").join("Desktop").join("Screenshots"),
+            home.join("Desktop").join("Screenshots"),
+            home.join("OneDrive").join("Pictures").join("Screenshots"),
+            home.join("Pictures").join("Screenshots"),
+            home.join("Pictures"),
+        ] {
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        return home.join("Pictures").join("Screenshots");
+    }
+    default_recordings_dir()
+}
+
+pub fn default_recordings_dir() -> PathBuf {
+    if let Some(repo) = resolve_repo_root() {
+        return repo.join("recordings");
+    }
+    if let Some(home) = home_dir() {
+        let videos = home.join("Videos");
+        if videos.is_dir() {
+            return videos.join("Shutterpane");
+        }
+        return home.join("Shutterpane").join("recordings");
+    }
+    PathBuf::from("recordings")
+}
+
+pub fn resolve_repo_root() -> Option<PathBuf> {
+    if let Some(configured) = env::var_os("SHUTTERPANE_REPO") {
+        let path = PathBuf::from(configured);
+        if path.join("screen_tools.py").is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let pointer = exe_dir.join("repo_path.txt");
+            if let Ok(contents) = fs::read_to_string(&pointer) {
+                let candidate = PathBuf::from(contents.trim());
+                if candidate.join("screen_tools.py").is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for ancestor in exe.ancestors() {
+            if ancestor.join("screen_tools.py").is_file() {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("screen_tools.py").is_file() {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+pub fn unique_path_with_prefix(dir: &Path, prefix: &str, ext: &str) -> Result<PathBuf> {
+    fs::create_dir_all(dir).with_context(|| format!("create folder {}", dir.display()))?;
+    let clean_ext = ext.trim_start_matches('.');
+    let stem = format!("{prefix}_{}", Local::now().format("%Y%m%d_%H%M%S"));
+    let first = dir.join(format!("{stem}.{clean_ext}"));
+    if !first.exists() {
+        return Ok(first);
+    }
+    for index in 2..=9999 {
+        let candidate = dir.join(format!("{stem}-{index}.{clean_ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("Could not allocate a unique filename in {}", dir.display());
+}
+
+pub fn unique_screenshot_path(dir: &Path, ext: &str) -> Result<PathBuf> {
+    unique_path_with_prefix(dir, "Screenshot", ext)
+}
+
+pub fn unique_recording_path(dir: &Path) -> Result<PathBuf> {
+    unique_path_with_prefix(dir, "Recording", "mp4")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_paths_never_collide() {
+        let temp = std::env::temp_dir().join(format!("shutterpane-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let first = unique_path_with_prefix(&temp, "Check", "png").unwrap();
+        assert!(!first.exists());
+        fs::write(&first, b"one").unwrap();
+        let second = unique_path_with_prefix(&temp, "Check", "png").unwrap();
+        assert_ne!(first, second);
+        assert!(second.to_string_lossy().ends_with(".png"));
+        assert!(!second.exists());
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn settings_roundtrip_json() {
+        let settings = AppSettings::default();
+        let json = serde_json::to_string(&settings).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.fps, 30);
+        assert_eq!(parsed.audio, "none");
+        assert!(parsed.text_backdrop);
+    }
+}

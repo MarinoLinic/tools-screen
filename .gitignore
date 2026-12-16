@@ -1,0 +1,17 @@
+recordings/
+.screen-work/
+**/.screen-work/
+__pycache__/
+*.pyc
+.setup/
+target/
+*.mp4
+*.png
+!docs/screenshots/*.png
+!assets/app-icon.png
+*.webm
+Shutterpane.lnk
+TOOL_CATALOG.md
+scripts/check_tool_catalog.py
+docs/codex-handoff-rule.md
+skills/project-handoff/

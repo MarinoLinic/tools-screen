@@ -1,0 +1,746 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    North,
+    South,
+    East,
+    West,
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+}
+
+impl SelectionRect {
+    pub fn from_points(a: [i32; 2], b: [i32; 2]) -> Self {
+        let x0 = a[0].min(b[0]);
+        let y0 = a[1].min(b[1]);
+        let x1 = a[0].max(b[0]);
+        let y1 = a[1].max(b[1]);
+        Self {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(1) as u32,
+            height: (y1 - y0).max(1) as u32,
+        }
+    }
+
+    pub fn right(self) -> i32 {
+        self.x + self.width as i32
+    }
+
+    pub fn bottom(self) -> i32 {
+        self.y + self.height as i32
+    }
+
+    pub fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    pub fn clamped(self, bounds: (i32, i32, u32, u32)) -> Self {
+        let (bx, by, bw, bh) = bounds;
+        let max_w = bw.max(1);
+        let max_h = bh.max(1);
+        let width = self.width.clamp(1, max_w);
+        let height = self.height.clamp(1, max_h);
+        let x = self.x.clamp(bx, bx + (max_w - width) as i32);
+        let y = self.y.clamp(by, by + (max_h - height) as i32);
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn move_by(self, dx: i32, dy: i32, bounds: (i32, i32, u32, u32)) -> Self {
+        let moved = Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        };
+        moved.clamped(bounds)
+    }
+
+    pub fn resized(
+        anchor_rect: Self,
+        handle: ResizeHandle,
+        dx: i32,
+        dy: i32,
+        bounds: (i32, i32, u32, u32),
+    ) -> Self {
+        let mut left = anchor_rect.x;
+        let mut top = anchor_rect.y;
+        let mut right = anchor_rect.right();
+        let mut bottom = anchor_rect.bottom();
+
+        match handle {
+            ResizeHandle::North => top += dy,
+            ResizeHandle::South => bottom += dy,
+            ResizeHandle::West => left += dx,
+            ResizeHandle::East => right += dx,
+            ResizeHandle::NorthWest => {
+                left += dx;
+                top += dy;
+            }
+            ResizeHandle::NorthEast => {
+                right += dx;
+                top += dy;
+            }
+            ResizeHandle::SouthWest => {
+                left += dx;
+                bottom += dy;
+            }
+            ResizeHandle::SouthEast => {
+                right += dx;
+                bottom += dy;
+            }
+        }
+
+        let (bx, by, bw, bh) = bounds;
+        let max_x = bx + bw.max(1) as i32;
+        let max_y = by + bh.max(1) as i32;
+        left = left.clamp(bx, max_x);
+        right = right.clamp(bx, max_x);
+        top = top.clamp(by, max_y);
+        bottom = bottom.clamp(by, max_y);
+
+        let x = left.min(right);
+        let y = top.min(bottom);
+        let width = (left.max(right) - x).max(1) as u32;
+        let height = (top.max(bottom) - y).max(1) as u32;
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn handle_center(self, handle: ResizeHandle) -> [i32; 2] {
+        let cx = self.x + (self.width as i32) / 2;
+        let cy = self.y + (self.height as i32) / 2;
+        let r = self.right();
+        let b = self.bottom();
+        match handle {
+            ResizeHandle::North => [cx, self.y],
+            ResizeHandle::South => [cx, b],
+            ResizeHandle::West => [self.x, cy],
+            ResizeHandle::East => [r, cy],
+            ResizeHandle::NorthWest => [self.x, self.y],
+            ResizeHandle::NorthEast => [r, self.y],
+            ResizeHandle::SouthWest => [self.x, b],
+            ResizeHandle::SouthEast => [r, b],
+        }
+    }
+}
+
+pub const ALL_HANDLES: &[ResizeHandle] = &[
+    ResizeHandle::NorthWest,
+    ResizeHandle::North,
+    ResizeHandle::NorthEast,
+    ResizeHandle::East,
+    ResizeHandle::SouthEast,
+    ResizeHandle::South,
+    ResizeHandle::SouthWest,
+    ResizeHandle::West,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tool {
+    Select,
+    Pen,
+    Line,
+    Arrow,
+    Rect,
+    Ellipse,
+    Highlighter,
+    Text,
+    Blur,
+    Step,
+}
+
+impl Tool {
+    pub const RAIL: &[Tool] = &[
+        Tool::Select,
+        Tool::Pen,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Highlighter,
+        Tool::Text,
+        Tool::Blur,
+        Tool::Step,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Pen => "Pen",
+            Tool::Line => "Line",
+            Tool::Arrow => "Arrow",
+            Tool::Rect => "Rectangle",
+            Tool::Ellipse => "Ellipse",
+            Tool::Highlighter => "Highlight",
+            Tool::Text => "Text",
+            Tool::Blur => "Blur",
+            Tool::Step => "Step",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Tool::Select => "V",
+            Tool::Pen => "P",
+            Tool::Line => "L",
+            Tool::Arrow => "A",
+            Tool::Rect => "R",
+            Tool::Ellipse => "O",
+            Tool::Highlighter => "H",
+            Tool::Text => "T",
+            Tool::Blur => "B",
+            Tool::Step => "N",
+        }
+    }
+
+    pub fn uses_color(self) -> bool {
+        !matches!(self, Tool::Select | Tool::Blur)
+    }
+
+    pub fn uses_font_size(self) -> bool {
+        matches!(self, Tool::Text)
+    }
+
+    pub fn uses_stroke(self) -> bool {
+        matches!(
+            self,
+            Tool::Pen | Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Highlighter
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Annotation {
+    Pen {
+        points: Vec<[f32; 2]>,
+        color: [u8; 4],
+        stroke: f32,
+    },
+    Highlighter {
+        points: Vec<[f32; 2]>,
+        color: [u8; 4],
+        stroke: f32,
+    },
+    Line {
+        start: [f32; 2],
+        end: [f32; 2],
+        color: [u8; 4],
+        stroke: f32,
+    },
+    Arrow {
+        start: [f32; 2],
+        end: [f32; 2],
+        color: [u8; 4],
+        stroke: f32,
+    },
+    Rect {
+        min: [f32; 2],
+        max: [f32; 2],
+        color: [u8; 4],
+        stroke: f32,
+    },
+    Ellipse {
+        min: [f32; 2],
+        max: [f32; 2],
+        color: [u8; 4],
+        stroke: f32,
+    },
+    Text {
+        pos: [f32; 2],
+        content: String,
+        color: [u8; 4],
+        font_size: f32,
+        backdrop: bool,
+    },
+    Blur {
+        min: [f32; 2],
+        max: [f32; 2],
+        block_size: u32,
+    },
+    Step {
+        center: [f32; 2],
+        number: u32,
+        color: [u8; 4],
+        radius: f32,
+    },
+}
+
+impl Annotation {
+    pub fn bounding_box(&self) -> ([f32; 2], [f32; 2]) {
+        match self {
+            Annotation::Pen { points, stroke, .. }
+            | Annotation::Highlighter { points, stroke, .. } => {
+                let pad = (*stroke).max(4.0);
+                let mut min = [f32::MAX, f32::MAX];
+                let mut max = [f32::MIN, f32::MIN];
+                for p in points {
+                    min[0] = min[0].min(p[0]);
+                    min[1] = min[1].min(p[1]);
+                    max[0] = max[0].max(p[0]);
+                    max[1] = max[1].max(p[1]);
+                }
+                ([min[0] - pad, min[1] - pad], [max[0] + pad, max[1] + pad])
+            }
+            Annotation::Line {
+                start, end, stroke, ..
+            }
+            | Annotation::Arrow {
+                start, end, stroke, ..
+            } => {
+                let pad = (*stroke * 2.5).max(8.0);
+                (
+                    [start[0].min(end[0]) - pad, start[1].min(end[1]) - pad],
+                    [start[0].max(end[0]) + pad, start[1].max(end[1]) + pad],
+                )
+            }
+            Annotation::Rect {
+                min, max, stroke, ..
+            }
+            | Annotation::Ellipse {
+                min, max, stroke, ..
+            } => {
+                let pad = (*stroke).max(4.0);
+                (
+                    [min[0].min(max[0]) - pad, min[1].min(max[1]) - pad],
+                    [min[0].max(max[0]) + pad, min[1].max(max[1]) + pad],
+                )
+            }
+            Annotation::Blur { min, max, .. } => (
+                [min[0].min(max[0]), min[1].min(max[1])],
+                [min[0].max(max[0]), min[1].max(max[1])],
+            ),
+            Annotation::Text {
+                pos,
+                content,
+                font_size,
+                backdrop,
+                ..
+            } => {
+                let pad = if *backdrop { 8.0 } else { 2.0 };
+                let (w, h) = estimate_text_extent(content, *font_size);
+                (
+                    [pos[0] - pad, pos[1] - pad],
+                    [pos[0] + w + pad, pos[1] + h + pad],
+                )
+            }
+            Annotation::Step { center, radius, .. } => (
+                [center[0] - radius - 3.0, center[1] - radius - 3.0],
+                [center[0] + radius + 3.0, center[1] + radius + 3.0],
+            ),
+        }
+    }
+
+    pub fn hit_test(&self, pt: [f32; 2], tolerance: f32) -> bool {
+        match self {
+            Annotation::Pen { points, stroke, .. } => {
+                let r = (*stroke * 0.6).max(tolerance);
+                hit_polyline(points, pt, r)
+            }
+            Annotation::Highlighter { points, stroke, .. } => {
+                let r = ((*stroke * 2.4).clamp(16.0, 56.0) * 0.5).max(tolerance);
+                hit_polyline(points, pt, r)
+            }
+            Annotation::Line {
+                start, end, stroke, ..
+            }
+            | Annotation::Arrow {
+                start, end, stroke, ..
+            } => dist_to_segment(pt, *start, *end) <= (*stroke * 0.7).max(tolerance),
+            Annotation::Rect {
+                min, max, stroke, ..
+            } => {
+                let left = min[0].min(max[0]);
+                let right = min[0].max(max[0]);
+                let top = min[1].min(max[1]);
+                let bottom = min[1].max(max[1]);
+                let r = (*stroke * 0.7).max(tolerance);
+                let in_outer = pt[0] >= left - r
+                    && pt[0] <= right + r
+                    && pt[1] >= top - r
+                    && pt[1] <= bottom + r;
+                let in_inner = pt[0] >= left + r
+                    && pt[0] <= right - r
+                    && pt[1] >= top + r
+                    && pt[1] <= bottom - r;
+                in_outer && !in_inner
+            }
+            Annotation::Ellipse {
+                min, max, stroke, ..
+            } => {
+                let left = min[0].min(max[0]);
+                let right = min[0].max(max[0]);
+                let top = min[1].min(max[1]);
+                let bottom = min[1].max(max[1]);
+                let rx = ((right - left) * 0.5).max(1.0);
+                let ry = ((bottom - top) * 0.5).max(1.0);
+                let cx = left + rx;
+                let cy = top + ry;
+                let nx = (pt[0] - cx) / rx;
+                let ny = (pt[1] - cy) / ry;
+                let radial = (nx * nx + ny * ny).sqrt();
+                let ring_tol = ((*stroke * 0.7).max(tolerance)) / rx.min(ry);
+                (radial - 1.0).abs() <= ring_tol.max(0.12)
+            }
+            Annotation::Blur { min, max, .. } => {
+                let left = min[0].min(max[0]);
+                let right = min[0].max(max[0]);
+                let top = min[1].min(max[1]);
+                let bottom = min[1].max(max[1]);
+                pt[0] >= left && pt[0] <= right && pt[1] >= top && pt[1] <= bottom
+            }
+            Annotation::Text { .. } => {
+                let (bmin, bmax) = self.bounding_box();
+                pt[0] >= bmin[0] - 4.0
+                    && pt[0] <= bmax[0] + 4.0
+                    && pt[1] >= bmin[1] - 4.0
+                    && pt[1] <= bmax[1] + 4.0
+            }
+            Annotation::Step { center, radius, .. } => {
+                let dx = pt[0] - center[0];
+                let dy = pt[1] - center[1];
+                (dx * dx + dy * dy).sqrt() <= *radius + tolerance.max(4.0)
+            }
+        }
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            Annotation::Pen { points, .. } | Annotation::Highlighter { points, .. } => {
+                for p in points {
+                    p[0] += dx;
+                    p[1] += dy;
+                }
+            }
+            Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
+                start[0] += dx;
+                start[1] += dy;
+                end[0] += dx;
+                end[1] += dy;
+            }
+            Annotation::Rect { min, max, .. }
+            | Annotation::Ellipse { min, max, .. }
+            | Annotation::Blur { min, max, .. } => {
+                min[0] += dx;
+                min[1] += dy;
+                max[0] += dx;
+                max[1] += dy;
+            }
+            Annotation::Text { pos, .. } => {
+                pos[0] += dx;
+                pos[1] += dy;
+            }
+            Annotation::Step { center, .. } => {
+                center[0] += dx;
+                center[1] += dy;
+            }
+        }
+    }
+
+    pub fn adjust_size(&mut self, delta: f32) -> bool {
+        match self {
+            Annotation::Text { font_size, .. } => {
+                let next = (*font_size + delta * 2.0).clamp(12.0, 96.0);
+                let changed = (next - *font_size).abs() > 0.01;
+                *font_size = next;
+                changed
+            }
+            Annotation::Pen { stroke, .. }
+            | Annotation::Highlighter { stroke, .. }
+            | Annotation::Line { stroke, .. }
+            | Annotation::Arrow { stroke, .. }
+            | Annotation::Rect { stroke, .. }
+            | Annotation::Ellipse { stroke, .. } => {
+                let next = (*stroke + delta).clamp(1.0, 24.0);
+                let changed = (next - *stroke).abs() > 0.01;
+                *stroke = next;
+                changed
+            }
+            Annotation::Step { radius, .. } => {
+                let next = (*radius + delta * 1.5).clamp(10.0, 34.0);
+                let changed = (next - *radius).abs() > 0.01;
+                *radius = next;
+                changed
+            }
+            Annotation::Blur { block_size, .. } => {
+                let step = if delta > 0.0 { 2i32 } else { -2i32 };
+                let next = (*block_size as i32 + step).clamp(6, 36) as u32;
+                let changed = next != *block_size;
+                *block_size = next;
+                changed
+            }
+        }
+    }
+
+    pub fn set_color(&mut self, new_color: [u8; 4]) -> bool {
+        match self {
+            Annotation::Pen { color, .. }
+            | Annotation::Highlighter { color, .. }
+            | Annotation::Line { color, .. }
+            | Annotation::Arrow { color, .. }
+            | Annotation::Rect { color, .. }
+            | Annotation::Ellipse { color, .. }
+            | Annotation::Text { color, .. }
+            | Annotation::Step { color, .. } => {
+                *color = new_color;
+                true
+            }
+            Annotation::Blur { .. } => false,
+        }
+    }
+}
+
+pub fn estimate_text_extent(content: &str, font_size: f32) -> (f32, f32) {
+    let lines: Vec<&str> = if content.is_empty() {
+        vec![""]
+    } else {
+        content.split('\n').collect()
+    };
+    let max_chars = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let width = max_chars * font_size * 0.56 + 10.0;
+    let height = (lines.len() as f32) * font_size * 1.28 + 4.0;
+    (width, height)
+}
+
+pub fn snap_endpoint(start: [f32; 2], end: [f32; 2], aspect_square: bool) -> [f32; 2] {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    if aspect_square {
+        let side = dx.abs().max(dy.abs());
+        return [
+            start[0] + if dx >= 0.0 { side } else { -side },
+            start[1] + if dy >= 0.0 { side } else { -side },
+        ];
+    }
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.001 {
+        return end;
+    }
+    let angle = dy.atan2(dx);
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (angle / step).round() * step;
+    [start[0] + len * snapped.cos(), start[1] + len * snapped.sin()]
+}
+
+fn hit_polyline(points: &[[f32; 2]], pt: [f32; 2], radius: f32) -> bool {
+    if points.is_empty() {
+        return false;
+    }
+    if points.len() == 1 {
+        let dx = pt[0] - points[0][0];
+        let dy = pt[1] - points[0][1];
+        return (dx * dx + dy * dy).sqrt() <= radius;
+    }
+    points
+        .windows(2)
+        .any(|seg| dist_to_segment(pt, seg[0], seg[1]) <= radius)
+}
+
+fn dist_to_segment(pt: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        let dx = pt[0] - a[0];
+        let dy = pt[1] - a[1];
+        return (dx * dx + dy * dy).sqrt();
+    }
+    let t = (((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let px = a[0] + t * abx;
+    let py = a[1] + t * aby;
+    ((pt[0] - px).powi(2) + (pt[1] - py).powi(2)).sqrt()
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AnnotationDocument {
+    pub items: Vec<Annotation>,
+    pub selected: Option<usize>,
+    undo_stack: Vec<Vec<Annotation>>,
+    redo_stack: Vec<Vec<Annotation>>,
+}
+
+impl AnnotationDocument {
+    pub fn snapshot(&mut self) {
+        self.undo_stack.push(self.items.clone());
+        if self.undo_stack.len() > 80 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn push(&mut self, item: Annotation) -> usize {
+        self.snapshot();
+        self.items.push(item);
+        let idx = self.items.len() - 1;
+        self.selected = Some(idx);
+        idx
+    }
+
+    pub fn next_step_number(&self) -> u32 {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Annotation::Step { number, .. } => Some(*number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.items.clone());
+        self.items = prev;
+        self.selected = None;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.items.clone());
+        self.items = next;
+        self.selected = None;
+        true
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        let Some(idx) = self.selected else {
+            return false;
+        };
+        if idx >= self.items.len() {
+            self.selected = None;
+            return false;
+        }
+        self.snapshot();
+        self.items.remove(idx);
+        self.selected = None;
+        true
+    }
+
+    pub fn hit_test(&self, pt: [f32; 2], tolerance: f32) -> Option<usize> {
+        (0..self.items.len())
+            .rev()
+            .find(|&idx| self.items[idx].hit_test(pt, tolerance))
+    }
+
+    pub fn clear(&mut self) {
+        if !self.items.is_empty() {
+            self.snapshot();
+            self.items.clear();
+            self.selected = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_clamp_move_and_all_eight_handles() {
+        let bounds = (-100, 0, 2000, 1080);
+        let base = SelectionRect::from_points([400, 300], [100, 100]);
+        assert_eq!(base.x, 100);
+        assert_eq!(base.y, 100);
+        assert_eq!(base.width, 300);
+        assert_eq!(base.height, 200);
+
+        let moved = base.move_by(-500, 950, bounds);
+        assert_eq!(moved.x, -100);
+        assert_eq!(moved.y, 880);
+        assert_eq!(moved.width, 300);
+        assert_eq!(moved.height, 200);
+
+        for &handle in ALL_HANDLES {
+            let resized = SelectionRect::resized(base, handle, 20, -15, bounds);
+            assert!(resized.width >= 1 && resized.height >= 1);
+            assert!(resized.x >= bounds.0 && resized.y >= bounds.1);
+            assert!(resized.right() <= bounds.0 + bounds.2 as i32);
+            assert!(resized.bottom() <= bounds.1 + bounds.3 as i32);
+        }
+
+        // Inverted drag across opposite corner stays normalized.
+        let flipped = SelectionRect::resized(base, ResizeHandle::NorthWest, 350, 250, bounds);
+        assert_eq!(flipped.x, 400);
+        assert_eq!(flipped.y, 300);
+        assert_eq!(flipped.width, 50);
+        assert_eq!(flipped.height, 50);
+    }
+
+    #[test]
+    fn undo_redo_delete_hit_test_and_steps() {
+        let mut doc = AnnotationDocument::default();
+        assert_eq!(doc.next_step_number(), 1);
+        doc.push(Annotation::Step {
+            center: [100.0, 100.0],
+            number: 1,
+            color: [255, 59, 48, 255],
+            radius: 16.0,
+        });
+        assert_eq!(doc.next_step_number(), 2);
+        doc.push(Annotation::Arrow {
+            start: [200.0, 200.0],
+            end: [320.0, 200.0],
+            color: [255, 59, 48, 255],
+            stroke: 4.0,
+        });
+        assert_eq!(doc.hit_test([260.0, 202.0], 8.0), Some(1));
+        assert_eq!(doc.hit_test([105.0, 98.0], 8.0), Some(0));
+
+        assert!(doc.undo());
+        assert_eq!(doc.items.len(), 1);
+        assert!(doc.redo());
+        assert_eq!(doc.items.len(), 2);
+
+        doc.selected = Some(0);
+        assert!(doc.delete_selected());
+        assert_eq!(doc.items.len(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.items.len(), 2);
+    }
+
+    #[test]
+    fn shift_snapping_locks_45_deg_and_square() {
+        let diag = snap_endpoint([10.0, 10.0], [110.0, 12.0], false);
+        assert!((diag[1] - 10.0).abs() < 1e-3);
+        let sq = snap_endpoint([10.0, 10.0], [90.0, 40.0], true);
+        assert_eq!(sq, [90.0, 90.0]);
+    }
+}
