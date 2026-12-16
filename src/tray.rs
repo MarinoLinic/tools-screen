@@ -1,12 +1,19 @@
 #[cfg(windows)]
 mod imp {
-    use crate::platform;
+    use crate::{
+        app::{TrayCommand, TrayOpenRequest, run_tray_overlay_host},
+        platform,
+    };
     use anyhow::{Result, bail};
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
         ptr,
-        sync::atomic::{AtomicBool, AtomicU32, Ordering},
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
@@ -52,6 +59,15 @@ mod imp {
 
     static HOTKEY_ACTIVE: AtomicBool = AtomicBool::new(false);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    struct TrayBridge {
+        tx: Mutex<mpsc::Sender<TrayCommand>>,
+        overlay_visible: Arc<AtomicBool>,
+        ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    }
+
+    static TRAY_BRIDGE: OnceLock<TrayBridge> = OnceLock::new();
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -81,19 +97,53 @@ mod imp {
         let _ = cmd.spawn();
     }
 
+    fn request_repaint() {
+        let Some(bridge) = TRAY_BRIDGE.get() else {
+            return;
+        };
+        if let Ok(guard) = bridge.ctx_slot.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.request_repaint();
+        }
+    }
+
+    fn signal_exit_overlay() {
+        let Some(bridge) = TRAY_BRIDGE.get() else {
+            return;
+        };
+        if let Ok(tx) = bridge.tx.lock() {
+            let _ = tx.send(TrayCommand::Exit);
+        }
+        let _ = platform::wake_hidden_overlay_window("Shutterpane Capture", -32000, -32000, 16, 16);
+        request_repaint();
+    }
+
     fn launch_capture(preselect_primary: bool, record_area: bool) {
-        if platform::is_window_visible_by_title("Shutterpane Capture") {
+        let Some(bridge) = TRAY_BRIDGE.get() else {
+            return;
+        };
+        if bridge.overlay_visible.load(Ordering::Acquire) {
             let _ = platform::show_window_by_title("Shutterpane Capture");
             return;
         }
-        let mut args = vec!["--capture"];
-        if preselect_primary {
-            args.push("--full");
+        let Ok(desktop) = platform::capture_virtual_desktop() else {
+            return;
+        };
+        let (vx, vy, vw, vh) = desktop.bounds();
+        let off_x = vx.saturating_sub(vw as i32).saturating_sub(4096);
+        let sent = bridge.tx.lock().is_ok_and(|tx| {
+            tx.send(TrayCommand::Open(TrayOpenRequest {
+                desktop,
+                preselect_primary,
+                record_area,
+            }))
+            .is_ok()
+        });
+        if sent {
+            let _ = platform::wake_hidden_overlay_window("Shutterpane Capture", off_x, vy, vw, vh);
+            request_repaint();
         }
-        if record_area {
-            args.push("--record-area");
-        }
-        spawn_self(&args);
     }
 
     fn open_hub() {
@@ -234,6 +284,7 @@ mod imp {
                         CMD_RECORD => launch_capture(false, true),
                         CMD_HUB => open_hub(),
                         CMD_EXIT => {
+                            signal_exit_overlay();
                             DestroyWindow(hwnd);
                         }
                         _ => {}
@@ -241,10 +292,13 @@ mod imp {
                     0
                 }
                 WM_CLOSE => {
+                    signal_exit_overlay();
                     DestroyWindow(hwnd);
                     0
                 }
                 WM_DESTROY => {
+                    TRAY_HWND.store(0, Ordering::Release);
+                    signal_exit_overlay();
                     UnregisterHotKey(hwnd, ID_HOTKEY_CAPTURE);
                     UnregisterHotKey(hwnd, ID_HOTKEY_FULL);
                     remove_tray_icon(hwnd);
@@ -252,6 +306,91 @@ mod imp {
                     0
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    fn run_tray_window_loop(ready_tx: mpsc::SyncSender<Result<()>>) {
+        let init = (|| -> Result<HWND> {
+            let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+            let class_w = wide(CLASS_NAME);
+            let title_w = wide(WINDOW_TITLE);
+            let taskbar_w = wide("TaskbarCreated");
+            TASKBAR_CREATED_MSG.store(
+                unsafe { RegisterWindowMessageW(taskbar_w.as_ptr()) },
+                Ordering::Relaxed,
+            );
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_w.as_ptr(),
+                ..unsafe { core::mem::zeroed() }
+            };
+            if unsafe { RegisterClassW(&wc) } == 0 {
+                bail!("Failed to register Shutterpane tray window class.");
+            }
+
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_w.as_ptr(),
+                    title_w.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null(),
+                )
+            };
+            anyhow::ensure!(!hwnd.is_null(), "Failed to create Shutterpane tray window.");
+            TRAY_HWND.store(hwnd as isize, Ordering::Release);
+
+            let mut registered =
+                unsafe { RegisterHotKey(hwnd, ID_HOTKEY_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT as u32) }
+                    != 0;
+            if !registered {
+                thread::sleep(Duration::from_millis(500));
+                registered = unsafe {
+                    RegisterHotKey(hwnd, ID_HOTKEY_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT as u32)
+                } != 0;
+            }
+            unsafe {
+                RegisterHotKey(
+                    hwnd,
+                    ID_HOTKEY_FULL,
+                    MOD_NOREPEAT | MOD_SHIFT,
+                    VK_SNAPSHOT as u32,
+                );
+            }
+            HOTKEY_ACTIVE.store(registered, Ordering::Relaxed);
+            unsafe { add_tray_icon(hwnd) };
+            Ok(hwnd)
+        })();
+
+        match init {
+            Ok(_hwnd) => {
+                let _ = ready_tx.send(Ok(()));
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        }
+
+        let mut msg: MSG = unsafe { core::mem::zeroed() };
+        loop {
+            let status = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if status <= 0 {
+                break;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
     }
@@ -267,76 +406,33 @@ mod imp {
             return Ok(());
         }
 
-        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
-        let class_w = wide(CLASS_NAME);
-        let title_w = wide(WINDOW_TITLE);
-        let taskbar_w = wide("TaskbarCreated");
-        TASKBAR_CREATED_MSG.store(
-            unsafe { RegisterWindowMessageW(taskbar_w.as_ptr()) },
-            Ordering::Relaxed,
-        );
+        let (tx, rx) = mpsc::channel();
+        let overlay_visible = Arc::new(AtomicBool::new(false));
+        let ctx_slot = Arc::new(Mutex::new(None));
+        let _ = TRAY_BRIDGE.set(TrayBridge {
+            tx: Mutex::new(tx),
+            overlay_visible: Arc::clone(&overlay_visible),
+            ctx_slot: Arc::clone(&ctx_slot),
+        });
 
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(tray_wnd_proc),
-            hInstance: hinst,
-            lpszClassName: class_w.as_ptr(),
-            ..unsafe { core::mem::zeroed() }
-        };
-        if unsafe { RegisterClassW(&wc) } == 0 {
-            bail!("Failed to register Shutterpane tray window class.");
-        }
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let tray_thread = thread::Builder::new()
+            .name("shutterpane-tray-win32".into())
+            .spawn(move || run_tray_window_loop(ready_tx))?;
 
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class_w.as_ptr(),
-                title_w.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                hinst,
-                ptr::null(),
-            )
-        };
-        anyhow::ensure!(!hwnd.is_null(), "Failed to create Shutterpane tray window.");
+        ready_rx
+            .recv()
+            .unwrap_or_else(|_| bail!("Shutterpane tray thread exited unexpectedly."))?;
 
-        let mut registered =
-            unsafe { RegisterHotKey(hwnd, ID_HOTKEY_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT as u32) }
-                != 0;
-        if !registered {
-            thread::sleep(Duration::from_millis(500));
-            registered = unsafe {
-                RegisterHotKey(hwnd, ID_HOTKEY_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT as u32)
-            } != 0;
-        }
-        unsafe {
-            RegisterHotKey(
-                hwnd,
-                ID_HOTKEY_FULL,
-                MOD_NOREPEAT | MOD_SHIFT,
-                VK_SNAPSHOT as u32,
-            );
-        }
-        HOTKEY_ACTIVE.store(registered, Ordering::Relaxed);
-
-        unsafe { add_tray_icon(hwnd) };
-
-        let mut msg: MSG = unsafe { core::mem::zeroed() };
-        loop {
-            let status = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-            if status <= 0 {
-                break;
-            }
+        let host_res = run_tray_overlay_host(rx, overlay_visible, ctx_slot);
+        let hwnd_raw = TRAY_HWND.load(Ordering::Acquire);
+        if hwnd_raw != 0 {
             unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
             }
         }
-        Ok(())
+        let _ = tray_thread.join();
+        host_res
     }
 }
 

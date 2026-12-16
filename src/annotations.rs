@@ -258,19 +258,22 @@ pub enum Annotation {
         max: [f32; 2],
         color: [u8; 4],
         stroke: f32,
+        fill: Option<[u8; 4]>,
     },
     Ellipse {
         min: [f32; 2],
         max: [f32; 2],
         color: [u8; 4],
         stroke: f32,
+        fill: Option<[u8; 4]>,
     },
     Text {
         pos: [f32; 2],
+        max_width: f32,
         content: String,
         color: [u8; 4],
         font_size: f32,
-        backdrop: bool,
+        bg_color: Option<[u8; 4]>,
     },
     Blur {
         min: [f32; 2],
@@ -331,16 +334,26 @@ impl Annotation {
             ),
             Annotation::Text {
                 pos,
+                max_width,
                 content,
                 font_size,
-                backdrop,
+                bg_color,
                 ..
             } => {
-                let pad = if *backdrop { 8.0 } else { 2.0 };
-                let (w, h) = estimate_text_extent(content, *font_size);
+                let pad_x = if bg_color.is_some() {
+                    (*font_size * 0.34).clamp(5.0, 14.0)
+                } else {
+                    2.0
+                };
+                let pad_y = if bg_color.is_some() {
+                    (*font_size * 0.22).clamp(3.0, 10.0)
+                } else {
+                    2.0
+                };
+                let (w, h) = text_box_metrics(content, *font_size, *max_width);
                 (
-                    [pos[0] - pad, pos[1] - pad],
-                    [pos[0] + w + pad, pos[1] + h + pad],
+                    [pos[0] - pad_x, pos[1] - pad_y],
+                    [pos[0] + w + pad_x, pos[1] + h + pad_y],
                 )
             }
             Annotation::Step { center, radius, .. } => (
@@ -367,7 +380,11 @@ impl Annotation {
                 start, end, stroke, ..
             } => dist_to_segment(pt, *start, *end) <= (*stroke * 0.7).max(tolerance),
             Annotation::Rect {
-                min, max, stroke, ..
+                min,
+                max,
+                stroke,
+                fill,
+                ..
             } => {
                 let left = min[0].min(max[0]);
                 let right = min[0].max(max[0]);
@@ -378,6 +395,9 @@ impl Annotation {
                     && pt[0] <= right + r
                     && pt[1] >= top - r
                     && pt[1] <= bottom + r;
+                if fill.is_some() {
+                    return in_outer;
+                }
                 let in_inner = pt[0] >= left + r
                     && pt[0] <= right - r
                     && pt[1] >= top + r
@@ -385,7 +405,11 @@ impl Annotation {
                 in_outer && !in_inner
             }
             Annotation::Ellipse {
-                min, max, stroke, ..
+                min,
+                max,
+                stroke,
+                fill,
+                ..
             } => {
                 let left = min[0].min(max[0]);
                 let right = min[0].max(max[0]);
@@ -399,7 +423,11 @@ impl Annotation {
                 let ny = (pt[1] - cy) / ry;
                 let radial = (nx * nx + ny * ny).sqrt();
                 let ring_tol = ((*stroke * 0.7).max(tolerance)) / rx.min(ry);
-                (radial - 1.0).abs() <= ring_tol.max(0.12)
+                if fill.is_some() {
+                    radial <= 1.0 + ring_tol.max(0.12)
+                } else {
+                    (radial - 1.0).abs() <= ring_tol.max(0.12)
+                }
             }
             Annotation::Blur { min, max, .. } => {
                 let left = min[0].min(max[0]);
@@ -509,20 +537,78 @@ impl Annotation {
     }
 }
 
-pub fn estimate_text_extent(content: &str, font_size: f32) -> (f32, f32) {
-    let lines: Vec<&str> = if content.is_empty() {
-        vec![""]
-    } else {
-        content.split('\n').collect()
-    };
-    let max_chars = lines
+pub fn estimate_line_width(line: &str, font_size: f32) -> f32 {
+    line.chars()
+        .map(|ch| {
+            let factor = if ch.is_ascii_whitespace() {
+                0.30
+            } else if "ilItfjr.,:;'!|".contains(ch) {
+                0.32
+            } else if "mwMW@#%&".contains(ch) || ch.is_uppercase() {
+                0.68
+            } else {
+                0.54
+            };
+            factor * font_size
+        })
+        .sum()
+}
+
+pub fn wrap_text_lines(content: &str, font_size: f32, max_width: f32) -> Vec<String> {
+    let pad = (font_size * 0.34).clamp(5.0, 14.0);
+    let limit = (max_width - pad).max(font_size * 2.0);
+    let mut out = Vec::new();
+    for para in content.split('\n') {
+        if para.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in para.split(' ') {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if estimate_line_width(&candidate, font_size) <= limit {
+                current = candidate;
+            } else {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                if estimate_line_width(word, font_size) <= limit {
+                    current = word.to_string();
+                } else {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        let mut next = chunk.clone();
+                        next.push(ch);
+                        if !chunk.is_empty() && estimate_line_width(&next, font_size) > limit {
+                            out.push(std::mem::take(&mut chunk));
+                        }
+                        chunk.push(ch);
+                    }
+                    current = chunk;
+                }
+            }
+        }
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+pub fn text_box_metrics(content: &str, font_size: f32, max_width: f32) -> (f32, f32) {
+    let lines = wrap_text_lines(content, font_size, max_width);
+    let limit = max_width.max(font_size * 2.0);
+    let max_line_w = lines
         .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(1) as f32;
-    let width = max_chars * font_size * 0.56 + 10.0;
-    let height = (lines.len() as f32) * font_size * 1.28 + 4.0;
+        .map(|l| estimate_line_width(l, font_size))
+        .fold(font_size * 1.4, f32::max);
+    let width = max_line_w.min(limit) + 4.0;
+    let height = (lines.len().max(1) as f32) * font_size * 1.28 + 2.0;
     (width, height)
 }
 

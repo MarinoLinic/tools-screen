@@ -1,4 +1,4 @@
-use crate::annotations::{Annotation, SelectionRect};
+use crate::annotations::{Annotation, SelectionRect, wrap_text_lines};
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder};
 use resvg::{tiny_skia, usvg};
@@ -6,12 +6,12 @@ use std::{
     fs::{self, File},
     io::BufWriter,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone)]
 pub struct FontCache {
-    pub db: Arc<usvg::fontdb::Database>,
+    db: Arc<OnceLock<Arc<usvg::fontdb::Database>>>,
     pub primary_family: String,
     pub proportional_bytes: Option<Arc<[u8]>>,
     pub monospace_bytes: Option<Arc<[u8]>>,
@@ -19,55 +19,55 @@ pub struct FontCache {
 
 impl FontCache {
     pub fn load() -> Self {
-        let mut db = usvg::fontdb::Database::new();
         let mut proportional_bytes = None;
         let mut monospace_bytes = None;
+        let mut primary_family = "sans-serif".to_string();
 
         #[cfg(windows)]
         {
-            for path in [
-                r"C:\Windows\Fonts\segoeui.ttf",
-                r"C:\Windows\Fonts\segoeuib.ttf",
-                r"C:\Windows\Fonts\arial.ttf",
-            ] {
-                let p = Path::new(path);
-                if p.is_file() {
-                    if proportional_bytes.is_none() && path.ends_with("segoeui.ttf") {
-                        proportional_bytes = fs::read(p).ok().map(Arc::from);
-                    }
-                    let _ = db.load_font_file(p);
-                }
+            let segoe = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
+            if segoe.is_file() {
+                proportional_bytes = fs::read(segoe).ok().map(Arc::from);
+                primary_family = "Segoe UI".to_string();
+            } else if Path::new(r"C:\Windows\Fonts\arial.ttf").is_file() {
+                primary_family = "Arial".to_string();
             }
             let consola = Path::new(r"C:\Windows\Fonts\consola.ttf");
             if consola.is_file() {
                 monospace_bytes = fs::read(consola).ok().map(Arc::from);
-                let _ = db.load_font_file(consola);
             }
         }
 
-        if db.is_empty() {
-            db.load_system_fonts();
-        }
-        let primary_family = if db.faces().any(|f| {
-            f.families
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("Segoe UI"))
-        }) {
-            "Segoe UI".to_string()
-        } else if let Some(face) = db.faces().next()
-            && let Some((name, _)) = face.families.first()
-        {
-            name.clone()
-        } else {
-            "sans-serif".to_string()
-        };
-
         Self {
-            db: Arc::new(db),
+            db: Arc::new(OnceLock::new()),
             primary_family,
             proportional_bytes,
             monospace_bytes,
         }
+    }
+
+    pub fn db(&self) -> Arc<usvg::fontdb::Database> {
+        Arc::clone(self.db.get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            #[cfg(windows)]
+            {
+                for path in [
+                    r"C:\Windows\Fonts\segoeui.ttf",
+                    r"C:\Windows\Fonts\segoeuib.ttf",
+                    r"C:\Windows\Fonts\arial.ttf",
+                    r"C:\Windows\Fonts\consola.ttf",
+                ] {
+                    let p = Path::new(path);
+                    if p.is_file() {
+                        let _ = db.load_font_file(p);
+                    }
+                }
+            }
+            if db.is_empty() {
+                db.load_system_fonts();
+            }
+            Arc::new(db)
+        }))
     }
 
     pub fn apply_to_egui(&self, ctx: &egui::Context) {
@@ -205,8 +205,7 @@ fn render_annotation(
             stroke,
         } => {
             let width = (*stroke * 2.4).clamp(16.0, 56.0);
-            let translucent = [color[0], color[1], color[2], 96];
-            stroke_polyline(pixmap, points, ox, oy, translucent, width, true);
+            stroke_polyline(pixmap, points, ox, oy, *color, width, true);
         }
         Annotation::Line {
             start,
@@ -235,6 +234,7 @@ fn render_annotation(
             max,
             color,
             stroke,
+            fill,
         } => {
             let left = min[0].min(max[0]) - ox;
             let top = min[1].min(max[1]) - oy;
@@ -242,6 +242,9 @@ fn render_annotation(
             let rh = (min[1] - max[1]).abs().max(1.0);
             if let Some(rect) = tiny_skia::Rect::from_xywh(left, top, rw, rh) {
                 let path = tiny_skia::PathBuilder::from_rect(rect);
+                if let Some(fc) = fill {
+                    fill_path(pixmap, &path, *fc);
+                }
                 stroke_path(pixmap, &path, *color, *stroke);
             }
         }
@@ -250,6 +253,7 @@ fn render_annotation(
             max,
             color,
             stroke,
+            fill,
         } => {
             let left = min[0].min(max[0]) - ox;
             let top = min[1].min(max[1]) - oy;
@@ -258,6 +262,9 @@ fn render_annotation(
             if let Some(rect) = tiny_skia::Rect::from_xywh(left, top, rw, rh)
                 && let Some(path) = tiny_skia::PathBuilder::from_oval(rect)
             {
+                if let Some(fc) = fill {
+                    fill_path(pixmap, &path, *fc);
+                }
                 stroke_path(pixmap, &path, *color, *stroke);
             }
         }
@@ -294,18 +301,20 @@ fn render_annotation(
         }
         Annotation::Text {
             pos,
+            max_width,
             content,
             color,
             font_size,
-            backdrop,
+            bg_color,
         } => {
             render_text_annotation(
                 pixmap,
                 [pos[0] - ox, pos[1] - oy],
+                *max_width,
                 content,
                 *color,
                 *font_size,
-                *backdrop,
+                *bg_color,
                 fonts,
             );
         }
@@ -428,10 +437,11 @@ fn fill_path(pixmap: &mut tiny_skia::PixmapMut, path: &tiny_skia::Path, color: [
 fn render_text_annotation(
     pixmap: &mut tiny_skia::PixmapMut,
     pos: [f32; 2],
+    max_width: f32,
     content: &str,
     color: [u8; 4],
     font_size: f32,
-    backdrop: bool,
+    bg_color: Option<[u8; 4]>,
     fonts: &FontCache,
 ) {
     if content.trim().is_empty() {
@@ -441,10 +451,11 @@ fn render_text_annotation(
     let height = pixmap.height().max(1);
     let hex_color = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
     let opacity = (color[3] as f32) / 255.0;
-    let line_height = font_size * 1.26;
+    let line_height = font_size * 1.28;
     let start_y = pos[1] + font_size * 0.92;
+    let wrapped = wrap_text_lines(content, font_size, max_width);
     let mut tspans = String::new();
-    for (idx, line) in content.split('\n').enumerate() {
+    for (idx, line) in wrapped.iter().enumerate() {
         let y = start_y + (idx as f32) * line_height;
         let escaped = escape_xml(if line.is_empty() { " " } else { line });
         tspans.push_str(&format!(
@@ -454,20 +465,21 @@ fn render_text_annotation(
     }
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
-<text font-family="{family}, sans-serif" font-size="{font_size:.2}" font-weight="600" fill="{hex_color}" fill-opacity="{opacity:.3}">{tspans}</text>
+<text font-family="{family}, sans-serif" font-size="{font_size:.2}" font-weight="400" fill="{hex_color}" fill-opacity="{opacity:.3}">{tspans}</text>
 </svg>"##,
         family = escape_xml(&fonts.primary_family),
     );
     let mut opt = usvg::Options {
         font_family: fonts.primary_family.clone(),
-        fontdb: Arc::clone(&fonts.db),
+        fontdb: fonts.db(),
         ..Default::default()
     };
     opt.font_size = font_size;
     let Ok(tree) = usvg::Tree::from_str(&svg, &opt) else {
         return;
     };
-    if backdrop
+    if let Some(bg) = bg_color
+        && bg[3] > 0
         && let Some(bbox) = tree.root().abs_bounding_box()
         && bbox.width() > 0.0
         && bbox.height() > 0.0
@@ -481,14 +493,7 @@ fn render_text_annotation(
             bbox.height() + pad_y * 2.0,
         ) {
             let path = rounded_rect_path(bg_rect, 6.0);
-            let luma =
-                0.299 * (color[0] as f32) + 0.587 * (color[1] as f32) + 0.114 * (color[2] as f32);
-            let pill_color = if luma < 75.0 {
-                [248, 246, 242, 224]
-            } else {
-                [16, 15, 22, 208]
-            };
-            fill_path(pixmap, &path, pill_color);
+            fill_path(pixmap, &path, bg);
         }
     }
     resvg::render(&tree, tiny_skia::Transform::identity(), pixmap);
@@ -516,7 +521,7 @@ fn render_centered_svg_label(
     );
     let opt = usvg::Options {
         font_family: fonts.primary_family.clone(),
-        fontdb: Arc::clone(&fonts.db),
+        fontdb: fonts.db(),
         ..Default::default()
     };
     if let Ok(tree) = usvg::Tree::from_str(&svg, &opt) {
@@ -651,7 +656,7 @@ mod tests {
             },
             Annotation::Highlighter {
                 points: vec![[50.0, 120.0], [180.0, 120.0]],
-                color: [255, 214, 10, 255],
+                color: [255, 214, 10, 96],
                 stroke: 6.0,
             },
             Annotation::Pen {
@@ -670,12 +675,14 @@ mod tests {
                 max: [220.0, 80.0],
                 color: [48, 209, 88, 255],
                 stroke: 3.0,
+                fill: Some([48, 209, 88, 110]),
             },
             Annotation::Ellipse {
                 min: [105.0, 40.0],
                 max: [145.0, 75.0],
                 color: [10, 132, 255, 255],
                 stroke: 3.0,
+                fill: None,
             },
             Annotation::Step {
                 center: [215.0, 145.0],
@@ -684,11 +691,12 @@ mod tests {
                 radius: 14.0,
             },
             Annotation::Text {
-                pos: [52.0, 132.0],
-                content: "Čaj – Šuma".to_string(),
+                pos: [52.0, 106.0],
+                max_width: 140.0,
+                content: "Čaj – Šuma wrapped line".to_string(),
                 color: [255, 255, 255, 255],
-                font_size: 20.0,
-                backdrop: true,
+                font_size: 18.0,
+                bg_color: Some([20, 40, 120, 180]),
             },
         ];
         let out = composite_selection(
@@ -704,10 +712,16 @@ mod tests {
         // Untouched corner matches source 1:1.
         assert_eq!(out.get_pixel(0, 0), desktop.pixels.get_pixel(40, 30));
 
+        // Translucent filled rectangle tinted the interior without erasing it to opaque green.
+        let rect_fill = out.get_pixel(140, 28);
+        let rect_bg = desktop.pixels.get_pixel(180, 58);
+        assert_ne!(rect_fill, rect_bg);
+        assert!(rect_fill[1] > rect_bg[1]);
+
         // Ensure text actually changed pixels in the text region.
         let mut changed = 0usize;
-        for y in 98..135 {
-            for x in 10..160 {
+        for y in 74..132 {
+            for x in 10..155 {
                 if out.get_pixel(x, y) != desktop.pixels.get_pixel(x + 40, y + 30) {
                     changed += 1;
                 }
@@ -719,7 +733,7 @@ mod tests {
         annotations.clear();
         annotations.push(Annotation::Highlighter {
             points: vec![[50.0, 100.0], [190.0, 100.0]],
-            color: [255, 214, 10, 255],
+            color: [255, 214, 10, 96],
             stroke: 8.0,
         });
         let hl = composite_selection(

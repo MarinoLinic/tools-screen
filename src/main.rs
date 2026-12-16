@@ -1,13 +1,18 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use anyhow::{Context, Result};
-use shutterpane::app::{self, LaunchMode};
+use shutterpane::{
+    annotations::SelectionRect,
+    app::{self, LaunchMode},
+};
 use std::{path::PathBuf, process::ExitCode};
 
 fn parse_mode() -> Result<LaunchMode> {
     let mut args = std::env::args_os().skip(1);
     let Some(first) = args.next() else {
-        return Ok(LaunchMode::Hub);
+        return Ok(LaunchMode::Hub {
+            initial_record_region: None,
+        });
     };
     if first == "--tray" {
         if let Some(extra) = args.next() {
@@ -82,6 +87,35 @@ fn parse_mode() -> Result<LaunchMode> {
             }
         }
         return Ok(LaunchMode::Hud { pos });
+    }
+    if first == "--record-region" {
+        let parse_i32 = |raw: Option<std::ffi::OsString>, label: &str| -> Result<i32> {
+            raw.with_context(|| format!("Provide {label} after --record-region."))?
+                .to_string_lossy()
+                .parse()
+                .with_context(|| format!("Invalid {label} for --record-region."))
+        };
+        let parse_u32 = |raw: Option<std::ffi::OsString>, label: &str| -> Result<u32> {
+            raw.with_context(|| format!("Provide {label} after --record-region."))?
+                .to_string_lossy()
+                .parse()
+                .with_context(|| format!("Invalid {label} for --record-region."))
+        };
+        let x = parse_i32(args.next(), "X")?;
+        let y = parse_i32(args.next(), "Y")?;
+        let width = parse_u32(args.next(), "width")?.max(1);
+        let height = parse_u32(args.next(), "height")?.max(1);
+        if let Some(extra) = args.next() {
+            anyhow::bail!("Unknown --record-region option: {}", extra.to_string_lossy());
+        }
+        return Ok(LaunchMode::Hub {
+            initial_record_region: Some(SelectionRect {
+                x,
+                y,
+                width,
+                height,
+            }),
+        });
     }
     if first == "--render-review" {
         let scenario = args

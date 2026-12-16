@@ -208,10 +208,10 @@ mod imp {
         let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
         let mut rgba = vec![0u8; byte_len];
         for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
+            let px = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+            let swizzled =
+                (px & 0x0000_FF00) | ((px & 0x0000_00FF) << 16) | ((px >> 16) & 0xFF) | 0xFF00_0000;
+            dst.copy_from_slice(&swizzled.to_ne_bytes());
         }
         let pixels = RgbaImage::from_raw(vw, vh, rgba)
             .context("Constructing RgbaImage from GDI DIB failed.")?;
@@ -299,6 +299,25 @@ mod imp {
             ) != 0;
             SetForegroundWindow(hwnd);
             ok
+        }
+    }
+
+    pub fn wake_hidden_overlay_window(title: &str, x: i32, y: i32, w: u32, h: u32) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                x,
+                y,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            ) != 0
         }
     }
 
@@ -406,6 +425,10 @@ mod imp {
         true
     }
 
+    pub fn wake_hidden_overlay_window(_title: &str, _x: i32, _y: i32, _w: u32, _h: u32) -> bool {
+        false
+    }
+
     pub fn hide_window_by_title(_title: &str) -> bool {
         false
     }
@@ -440,5 +463,5 @@ pub use imp::{
     capture_virtual_desktop, enable_dpi_awareness, exclude_window_from_capture_by_title,
     hide_window_by_title, is_window_visible_by_title, open_path, pin_fullscreen_overlay_window,
     primary_screen_rect, reveal_in_explorer, show_window_by_title, system_dpi_scale,
-    virtual_screen_rect, visible_window_titles,
+    virtual_screen_rect, visible_window_titles, wake_hidden_overlay_window,
 };

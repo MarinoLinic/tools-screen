@@ -42,7 +42,11 @@ pub struct AppSettings {
     pub default_color: [u8; 4],
     pub default_stroke: f32,
     pub default_font_size: f32,
-    pub text_backdrop: bool,
+    pub text_bg_enabled: bool,
+    pub text_bg_color: [u8; 4],
+    pub shape_fill_enabled: bool,
+    pub shape_fill_color: [u8; 4],
+    pub highlighter_alpha: u8,
 }
 
 impl Default for AppSettings {
@@ -56,7 +60,11 @@ impl Default for AppSettings {
             default_color: DEFAULT_COLOR,
             default_stroke: DEFAULT_STROKE,
             default_font_size: DEFAULT_FONT_SIZE,
-            text_backdrop: true,
+            text_bg_enabled: true,
+            text_bg_color: [16, 15, 22, 210],
+            shape_fill_enabled: false,
+            shape_fill_color: [255, 59, 48, 72],
+            highlighter_alpha: 96,
         }
     }
 }

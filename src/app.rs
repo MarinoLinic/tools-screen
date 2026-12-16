@@ -53,7 +53,9 @@ const AMBER: Color32 = Color32::from_rgb(240, 185, 66);
 
 #[derive(Debug, Clone)]
 pub enum LaunchMode {
-    Hub,
+    Hub {
+        initial_record_region: Option<SelectionRect>,
+    },
     Tray,
     CaptureQuick {
         preselect_primary: bool,
@@ -260,7 +262,9 @@ pub fn run(mode: LaunchMode) -> Result<()> {
 
     match mode {
         LaunchMode::Tray => unreachable!(),
-        LaunchMode::Hub => run_hub(settings, fonts, None),
+        LaunchMode::Hub {
+            initial_record_region,
+        } => run_hub(settings, fonts, initial_record_region),
         LaunchMode::CaptureQuick {
             preselect_primary,
             record_area,
@@ -400,6 +404,7 @@ fn run_capture_overlay(
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_decorations(false)
+            .with_taskbar(false)
             .with_always_on_top()
             .with_resizable(false)
             .with_position([vx as f32 / scale, vy as f32 / scale])
@@ -504,22 +509,7 @@ fn run_capture_overlay(
                 }
             }
         }
-        OverlayOutcome::SaveDialog(image) => {
-            let initial_dir = settings.screenshots_dir.clone();
-            let default_name = unique_screenshot_path(&initial_dir, "png")
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "Screenshot.png".into());
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Save screenshot")
-                .set_file_name(&default_name)
-                .add_filter("PNG image (lossless)", &["png"])
-                .add_filter("JPEG image", &["jpg", "jpeg"])
-                .add_filter("WebP image", &["webp"]);
-            if initial_dir.is_dir() {
-                dialog = dialog.set_directory(&initial_dir);
-            }
-            match dialog.save_file() {
+        OverlayOutcome::SaveDialog(image) => match build_save_dialog(&settings.screenshots_dir).save_file() {
                 Some(path) => match save_image(&image, &path) {
                     Ok(()) => {
                         if let Some(rf) = &result_file {
@@ -554,29 +544,8 @@ fn run_capture_overlay(
                     }
                     Ok(())
                 }
-            }
-        }
-        OverlayOutcome::Pin(image) => {
-            let temp_png = std::env::temp_dir().join(format!(
-                "shutterpane-pin-{}-{}.png",
-                std::process::id(),
-                Local::now().timestamp_millis()
-            ));
-            let res = save_image(&image, &temp_png).and_then(|()| {
-                let exe = std::env::current_exe().context("Locate Shutterpane executable")?;
-                let mut cmd = Command::new(exe);
-                cmd.arg("--pin")
-                    .arg(&temp_png)
-                    .arg("--temp")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                #[cfg(windows)]
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                cmd.spawn().context("Launch pinned capture window")?;
-                Ok(())
-            });
-            match res {
+            },
+        OverlayOutcome::Pin(image) => match spawn_pin_window(&image) {
                 Ok(()) => {
                     if let Some(rf) = &result_file {
                         write_capture_result(
@@ -590,7 +559,6 @@ fn run_capture_overlay(
                     Ok(())
                 }
                 Err(err) => {
-                    let _ = std::fs::remove_file(&temp_png);
                     if let Some(rf) = &result_file {
                         write_capture_result(
                             rf,
@@ -603,8 +571,7 @@ fn run_capture_overlay(
                         Err(err)
                     }
                 }
-            }
-        }
+            },
         OverlayOutcome::RecordRegion(sel) => {
             if let Some(rf) = &result_file {
                 write_capture_result(
@@ -622,6 +589,280 @@ fn run_capture_overlay(
             }
         }
     }
+}
+
+pub struct TrayOpenRequest {
+    pub desktop: platform::CapturedDesktop,
+    pub preselect_primary: bool,
+    pub record_area: bool,
+}
+
+pub enum TrayCommand {
+    Open(TrayOpenRequest),
+    Exit,
+}
+
+fn spawn_self_detached(args: &[String]) -> Result<()> {
+    let exe = std::env::current_exe().context("Locate Shutterpane executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()?;
+    Ok(())
+}
+
+fn spawn_pin_window(image: &RgbaImage) -> Result<()> {
+    let temp_png = std::env::temp_dir().join(format!(
+        "shutterpane-pin-{}-{}.png",
+        std::process::id(),
+        Local::now().timestamp_millis()
+    ));
+    let res = save_image(image, &temp_png).and_then(|()| {
+        spawn_self_detached(&[
+            "--pin".to_string(),
+            temp_png.to_string_lossy().into_owned(),
+            "--temp".to_string(),
+        ])
+        .context("Launch pinned capture window")
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&temp_png);
+    }
+    res
+}
+
+fn build_save_dialog(initial_dir: &Path) -> rfd::FileDialog {
+    let default_name = unique_screenshot_path(initial_dir, "png")
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "Screenshot.png".into());
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save screenshot")
+        .set_file_name(&default_name)
+        .add_filter("PNG image (lossless)", &["png"])
+        .add_filter("JPEG image", &["jpg", "jpeg"])
+        .add_filter("WebP image", &["webp"]);
+    if initial_dir.is_dir() {
+        dialog = dialog.set_directory(initial_dir);
+    }
+    dialog
+}
+
+fn dispatch_tray_outcome(outcome: OverlayOutcome, settings: AppSettings) {
+    match outcome {
+        OverlayOutcome::None | OverlayOutcome::Cancel => {}
+        OverlayOutcome::Copy(image) => {
+            let _ = copy_image_to_clipboard(&image);
+        }
+        OverlayOutcome::QuickSave(image) => {
+            let _ = unique_screenshot_path(&settings.screenshots_dir, "png")
+                .and_then(|path| save_image(&image, &path));
+        }
+        OverlayOutcome::SaveDialog(image) => {
+            let initial_dir = settings.screenshots_dir;
+            thread::spawn(move || {
+                if let Some(path) = build_save_dialog(&initial_dir).save_file() {
+                    let _ = save_image(&image, &path);
+                }
+            });
+        }
+        OverlayOutcome::Pin(image) => {
+            let _ = spawn_pin_window(&image);
+        }
+        OverlayOutcome::RecordRegion(sel) => {
+            let _ = spawn_self_detached(&[
+                "--record-region".to_string(),
+                sel.x.to_string(),
+                sel.y.to_string(),
+                sel.width.to_string(),
+                sel.height.to_string(),
+            ]);
+        }
+    }
+}
+
+struct TrayOverlayApp {
+    rx: mpsc::Receiver<TrayCommand>,
+    overlay_visible: Arc<AtomicBool>,
+    overlay: Option<OverlayState>,
+    cached_tex: Option<TextureHandle>,
+    fonts: FontCache,
+    settings: AppSettings,
+    painted_frames: u8,
+    pin_attempts: u8,
+    should_exit: bool,
+}
+
+impl TrayOverlayApp {
+    fn close_active_overlay(&mut self, ctx: &egui::Context) -> Option<OverlayState> {
+        let mut ov = self.overlay.take();
+        if let Some(state) = ov.as_mut() {
+            state.persist_preferences(&mut self.settings);
+            let _ = self.settings.save();
+            if let Some(tex) = state.take_texture() {
+                self.cached_tex = Some(tex);
+            }
+        }
+        self.painted_frames = 0;
+        self.pin_attempts = 0;
+        self.overlay_visible.store(false, Ordering::Release);
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        platform::hide_window_by_title("Shutterpane Capture");
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        ov
+    }
+}
+
+impl eframe::App for TrayOverlayApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                TrayCommand::Exit => {
+                    self.should_exit = true;
+                    self.overlay = None;
+                    self.overlay_visible.store(false, Ordering::Release);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                TrayCommand::Open(req) => {
+                    self.settings = AppSettings::load();
+                    let mode = if req.record_area {
+                        OverlayMode::SelectRecordArea
+                    } else {
+                        OverlayMode::Capture
+                    };
+                    let mut ov = OverlayState::new(req.desktop, mode, &self.settings);
+                    if req.preselect_primary {
+                        let (px, py, pw, ph) = platform::primary_screen_rect();
+                        ov.selection = Some(
+                            SelectionRect {
+                                x: px,
+                                y: py,
+                                width: pw,
+                                height: ph,
+                            }
+                            .clamped(ov.desktop.bounds()),
+                        );
+                    }
+                    if let Some(mut old) = self.overlay.take()
+                        && let Some(tex) = old.take_texture()
+                    {
+                        self.cached_tex = Some(tex);
+                    }
+                    if let Some(tex) = self.cached_tex.take() {
+                        ov.set_shared_texture(tex);
+                    }
+                    self.overlay = Some(ov);
+                    self.painted_frames = 0;
+                    self.pin_attempts = 0;
+                    self.overlay_visible.store(true, Ordering::Release);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.should_exit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            let _ = self.close_active_overlay(&ctx);
+            return;
+        }
+        let Some(ov) = self.overlay.as_mut() else {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |_| {});
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            return;
+        };
+
+        if self.painted_frames >= 1 && self.pin_attempts < 4 {
+            let (vx, vy, vw, vh) = ov.desktop.bounds();
+            let _ = platform::pin_fullscreen_overlay_window("Shutterpane Capture", vx, vy, vw, vh);
+            self.pin_attempts = self.pin_attempts.saturating_add(1);
+            if self.pin_attempts < 4 {
+                ctx.request_repaint();
+            }
+        }
+
+        let mut outcome = OverlayOutcome::None;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                outcome = ov.show_ui(ui, &self.fonts);
+            });
+
+        if self.painted_frames == 0 {
+            self.painted_frames = 1;
+            ctx.request_repaint();
+        }
+
+        if !matches!(outcome, OverlayOutcome::None) {
+            let _ = self.close_active_overlay(&ctx);
+            dispatch_tray_outcome(outcome, self.settings.clone());
+        }
+    }
+}
+
+pub fn run_tray_overlay_host(
+    rx: mpsc::Receiver<TrayCommand>,
+    overlay_visible: Arc<AtomicBool>,
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+) -> Result<()> {
+    let settings = AppSettings::load();
+    let fonts = FontCache::load();
+    let (_vx, _vy, vw, vh) = platform::virtual_screen_rect();
+    let scale = platform::system_dpi_scale();
+
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_position([-32000.0, -32000.0])
+            .with_inner_size([vw.max(1) as f32 / scale, vh.max(1) as f32 / scale])
+            .with_title("Shutterpane Capture")
+            .with_app_id("shutterpane")
+            .with_icon(app_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Shutterpane Capture",
+        options,
+        Box::new(move |cc| {
+            configure_theme(&cc.egui_ctx, &fonts);
+            *ctx_slot.lock().expect("tray ctx lock") = Some(cc.egui_ctx.clone());
+            let prewarm_tex = cc.egui_ctx.load_texture(
+                "shutterpane_desktop",
+                egui::ColorImage::filled([vw.max(1) as usize, vh.max(1) as usize], Color32::BLACK),
+                TextureOptions::NEAREST,
+            );
+            Ok(Box::new(TrayOverlayApp {
+                rx,
+                overlay_visible,
+                overlay: None,
+                cached_tex: Some(prewarm_tex),
+                fonts,
+                settings,
+                painted_frames: 0,
+                pin_attempts: 0,
+                should_exit: false,
+            }))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
 }
 
 enum PinSaveMsg {

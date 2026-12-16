@@ -1,6 +1,6 @@
 # Shutterpane
 
-[![CI](https://github.com/MarinoLinic/tools-screen/actions/workflows/ci.yml/badge.svg)](https://github.com/MarinoLinic/tools-screen/actions/workflows/ci.yml)
+[![CI](https://github.com/MarinoLinic/tools-shutterpane/actions/workflows/ci.yml/badge.svg)](https://github.com/MarinoLinic/tools-shutterpane/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Fast Windows region screenshots, vector markup, pinned captures, and recoverable MP4 screen recording, paired with a scriptable `screen` CLI.

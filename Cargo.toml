@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 description = "Fast region screenshots, vector markup, pinned captures, and recoverable screen recording"
-repository = "https://github.com/MarinoLinic/tools-screen"
+repository = "https://github.com/MarinoLinic/tools-shutterpane"
 build = "build.rs"
 
 [dependencies]
