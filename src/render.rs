@@ -4,7 +4,7 @@ use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage, codecs::jpeg::Jp
 use resvg::{tiny_skia, usvg};
 use std::{
     fs::{self, File},
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -591,12 +591,12 @@ pub fn save_image(image: &RgbaImage, path: &Path) -> Result<()> {
         .and_then(|e| e.to_str())
         .unwrap_or("png")
         .to_ascii_lowercase();
-    let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
-    let writer = BufWriter::new(file);
+    let file = File::create_new(path).with_context(|| format!("create {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
     match ext.as_str() {
         "jpg" | "jpeg" => {
             let rgb = DynamicImage::ImageRgba8(image.clone()).to_rgb8();
-            let encoder = JpegEncoder::new_with_quality(writer, 95);
+            let encoder = JpegEncoder::new_with_quality(&mut writer, 95);
             encoder
                 .write_image(
                     rgb.as_raw(),
@@ -608,16 +608,16 @@ pub fn save_image(image: &RgbaImage, path: &Path) -> Result<()> {
         }
         "webp" => {
             DynamicImage::ImageRgba8(image.clone())
-                .write_to(&mut BufWriter::new(File::create(path)?), ImageFormat::WebP)
+                .write_to(&mut writer, ImageFormat::WebP)
                 .with_context(|| format!("write WebP {}", path.display()))?;
         }
         _ => {
             DynamicImage::ImageRgba8(image.clone())
-                .write_to(&mut BufWriter::new(File::create(path)?), ImageFormat::Png)
+                .write_to(&mut writer, ImageFormat::Png)
                 .with_context(|| format!("write PNG {}", path.display()))?;
         }
     }
-    Ok(())
+    writer.flush().with_context(|| format!("finish {}", path.display()))
 }
 
 pub fn copy_image_to_clipboard(image: &RgbaImage) -> Result<()> {

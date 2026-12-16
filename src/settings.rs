@@ -233,6 +233,9 @@ mod tests {
         let first = unique_path_with_prefix(&temp, "Check", "png").unwrap();
         assert!(!first.exists());
         fs::write(&first, b"one").unwrap();
+        // A second capture can claim the chosen path before the encoder opens it.
+        assert!(crate::render::save_image(&image::RgbaImage::new(1, 1), &first).is_err());
+        assert_eq!(fs::read(&first).unwrap(), b"one");
         let second = unique_path_with_prefix(&temp, "Check", "png").unwrap();
         assert_ne!(first, second);
         assert!(second.to_string_lossy().ends_with(".png"));

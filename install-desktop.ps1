@@ -70,9 +70,11 @@ if ($trayHwnd -ne [IntPtr]::Zero) {
         Start-Sleep -Milliseconds 100
     }
 }
-Get-Process Shutterpane -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -eq $exe } |
-    Stop-Process -Force -ErrorAction SilentlyContinue
+foreach ($app in (Get-Process Shutterpane -ErrorAction SilentlyContinue)) {
+    if ($app.Path -eq $exe -and -not $app.WaitForExit(2000)) {
+        throw 'Finish any recording and close Shutterpane windows before updating. The installed app was preserved.'
+    }
+}
 
 function Publish-File([string]$path, [string]$destination) {
     $staged = "$destination.$([guid]::NewGuid().ToString('N')).new"

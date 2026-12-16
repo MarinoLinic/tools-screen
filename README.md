@@ -5,23 +5,27 @@
 
 Fast Windows region screenshots, vector markup, pinned captures, and recoverable MP4 screen recording, paired with a scriptable `screen` CLI.
 
+Press **Print Screen** and drag a box. Choose **Copy** or **Save** for a screenshot. For video, choose **Record** or press **Ctrl+R**. The selection becomes a live recording area. Screenshot annotations stay out of the video.
+
+Wait for the red dot, then use **Stop** on the floating bar. The hub returns after verification so you can open the MP4 or its folder. Set the frame rate, audio source and recording folder in the hub before capturing. Audio starts off by default.
+
 ![Shutterpane capture overlay with markup tools and selection actions](docs/screenshots/shutterpane-overlay.png)
 
 ## What it does
 
-- **Quick area capture and markup**: Freeze the full virtual desktop at 1:1 physical pixels across DPI-scaled monitors, drag or resize any selection with eight handles, and draw with Pen, Line, Arrow, Rectangle, Ellipse, translucent Highlighter, Text, pixel-mosaic Blur, or numbered Step badges.
-- **Full-quality resizeable text**: Click with the Text tool to type directly on the frozen screenshot, toggle a readable dark backdrop pill, double-click existing text to edit, drag the corner handle or scroll the mouse wheel to resize, and export lossless PNG via `resvg` with full Unicode support.
-- **Instant copy, save, and pin**: Copy directly to the Windows clipboard (`Ctrl+C`), save with a folder dialog (`Ctrl+S`), quick-save timestamped non-overwriting files (`Ctrl+Shift+S`), or float any cropped capture on top of other windows (`Ctrl+P`) with scroll-wheel zoom.
-- **Integrated screen recording**: Record any selected area, full display, or visible window at 15, 24, 30, or 60 fps with optional microphone, system audio, or both via Windows WASAPI. Recording uses fragmented MP4 working sessions and full-decode verification, with a floating control pill excluded from capture.
-- **Shared CLI and recovery**: Automate screenshots, recordings, crop/annotation specs, point-focused video zoom, review bundles, byte-limited chat previews, and interrupted recording recovery through `bin\screen.cmd`.
+- **Select and annotate** a region at full resolution. Resize it with eight handles. Draw freehand, add lines and arrows, highlight, pixelate, or number steps.
+- **Edit text and fills** by selecting a label, rectangle, or ellipse and changing its background color and opacity. Double-click text to edit it. Drag the side handle to wrap text or the corner to resize it.
+- **Copy, save, or pin** a screenshot. Quick Save creates a timestamped PNG. Pinned images stay above other windows and zoom with the scroll wheel.
+- **Record an area, display, or window** at 15, 24, 30, or 60 fps. Choose microphone, system audio, both, or silence. Use **Recover** to salvage an interrupted capture.
+- **Automate captures** with `bin\screen.cmd`. The CLI also supports annotations, timed zooms, review bundles, and recovery.
 
 ## Views
 
-| Desktop hub | Active recording & floating pill |
+| Desktop hub | Recording controls |
 | --- | --- |
 | ![Shutterpane desktop hub](docs/screenshots/shutterpane-hub.png) | ![Shutterpane active recording state](docs/screenshots/shutterpane-recording.png) |
 
-Floating recording HUD (`WDA_EXCLUDEFROMCAPTURE` keeps it out of recordings):
+The hub normally stays hidden during capture. The floating bar shows the timer and audio source. Shutterpane asks Windows to exclude the bar from the video.
 
 ![Shutterpane floating recording pill](docs/screenshots/shutterpane-hud.png)
 
@@ -69,7 +73,9 @@ Optionally add `bin\` to your user `PATH` so `screen` works from any terminal:
 .\Setup.cmd
 ```
 
-Press **Print Screen** anytime (left-click the tray icon for area capture, right-click for Hub/Recording/Exit), double-click **Shutterpane** on your Desktop, run **ScreenTools.cmd** in the repository folder, or run `screen capture`.
+Keep the checkout in place after installation. The installed app uses its Python recording engine. Run the installer again if you move the folder.
+
+Left-click the tray icon or run `screen capture` for area capture. Right-click the icon for recording and exit options. Open the hub from the **Shutterpane** desktop shortcut or **ScreenTools.cmd**.
 
 ## CLI usage
 
@@ -85,7 +91,7 @@ screen review --manifest review-input.json --print-json
 screen chat-preview REVIEW_DIR -o preview.html --print-json
 ```
 
-Commands keep the caller's working directory and refuse to overwrite existing outputs. Odd video dimensions are padded by at most one pixel for H.264. Recordings write fragmented media under `.screen-work/<session>` beside the output and publish only after full video and audio decoding passes. See [docs/RECORDING_RECOVERY.md](docs/RECORDING_RECOVERY.md), [ANNOTATIONS.md](ANNOTATIONS.md), [HANDOFFS.md](HANDOFFS.md), and [AI_USAGE.md](AI_USAGE.md).
+Commands keep the caller's working directory and refuse to overwrite existing outputs. Odd video dimensions are padded by at most one pixel for H.264. Recordings retain working media under `.screen-work/<session>` beside the output. Shutterpane decodes the video and any requested audio before publishing the MP4. See [recovery](docs/RECORDING_RECOVERY.md), [annotations](ANNOTATIONS.md), [review bundles](HANDOFFS.md), and [CLI usage](AI_USAGE.md).
 
 Saved screenshots and recordings share `screen annotate` for crop, text, arrows, highlights, shapes, symbols, and point-focused zoom:
 
@@ -98,6 +104,8 @@ Saved screenshots and recordings share `screen annotate` for crop, text, arrows,
 All capture, annotation, clipboard export, audio mixing, and video encoding run locally on your machine. When installed with default options, `Shutterpane.exe --tray` runs solely as a lightweight local Win32 tray icon listening for `Print Screen` and `Shift+Print Screen` (opt out with `-NoStartup -NoLaunchTray` or remove with `.\uninstall-desktop.ps1`). No network listener is opened, and nothing is uploaded. Preferences (`settings.json`) stay in `%LOCALAPPDATA%\Shutterpane`.
 
 ## Development
+
+See [verification](VERIFICATION.md) for the live Windows capture check and UI screenshots.
 
 ```powershell
 cargo test --locked --lib

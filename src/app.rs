@@ -107,7 +107,7 @@ enum CaptureOutcomeFile {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HudState {
     elapsed: f64,
-    fragments: u32,
+    phase: String,
     audio_label: String,
     stopping: bool,
 }
@@ -197,7 +197,6 @@ struct ActiveRecording {
     session: Option<RecordingSession>,
     hud: Option<HudProcess>,
     elapsed: f64,
-    fragments: u32,
     phase: String,
     source_label: String,
     audio_label: String,
@@ -208,7 +207,7 @@ impl ActiveRecording {
     fn hud_state(&self) -> HudState {
         HudState {
             elapsed: self.elapsed,
-            fragments: self.fragments,
+            phase: self.phase.clone(),
             audio_label: self.audio_label.clone(),
             stopping: self.stopping,
         }
@@ -291,7 +290,7 @@ fn run_hub(
 ) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([650.0, 585.0])
+            .with_inner_size([650.0, 620.0])
             .with_min_inner_size([560.0, 500.0])
             .with_title("Shutterpane")
             .with_app_id("shutterpane")
@@ -585,7 +584,7 @@ fn run_capture_overlay(
                 )?;
                 Ok(())
             } else {
-                run_hub(settings, fonts, Some(sel))
+                spawn_region_recording(sel)
             }
         }
     }
@@ -621,14 +620,13 @@ fn spawn_pin_window(image: &RgbaImage) -> Result<()> {
         std::process::id(),
         Local::now().timestamp_millis()
     ));
-    let res = save_image(image, &temp_png).and_then(|()| {
-        spawn_self_detached(&[
-            "--pin".to_string(),
-            temp_png.to_string_lossy().into_owned(),
-            "--temp".to_string(),
-        ])
-        .context("Launch pinned capture window")
-    });
+    save_image(image, &temp_png)?;
+    let res = spawn_self_detached(&[
+        "--pin".to_string(),
+        temp_png.to_string_lossy().into_owned(),
+        "--temp".to_string(),
+    ])
+    .context("Launch pinned capture window");
     if res.is_err() {
         let _ = std::fs::remove_file(&temp_png);
     }
@@ -652,37 +650,52 @@ fn build_save_dialog(initial_dir: &Path) -> rfd::FileDialog {
     dialog
 }
 
-fn dispatch_tray_outcome(outcome: OverlayOutcome, settings: AppSettings) {
+fn spawn_region_recording(sel: SelectionRect) -> Result<()> {
+    spawn_self_detached(&[
+        "--record-region".to_string(),
+        sel.x.to_string(),
+        sel.y.to_string(),
+        sel.width.to_string(),
+        sel.height.to_string(),
+    ])
+}
+
+fn dispatch_tray_outcome(outcome: OverlayOutcome, settings: AppSettings) -> Result<()> {
     match outcome {
         OverlayOutcome::None | OverlayOutcome::Cancel => {}
         OverlayOutcome::Copy(image) => {
-            let _ = copy_image_to_clipboard(&image);
+            copy_image_to_clipboard(&image)?;
         }
         OverlayOutcome::QuickSave(image) => {
-            let _ = unique_screenshot_path(&settings.screenshots_dir, "png")
-                .and_then(|path| save_image(&image, &path));
+            let path = unique_screenshot_path(&settings.screenshots_dir, "png")?;
+            save_image(&image, &path)?;
         }
         OverlayOutcome::SaveDialog(image) => {
             let initial_dir = settings.screenshots_dir;
             thread::spawn(move || {
-                if let Some(path) = build_save_dialog(&initial_dir).save_file() {
-                    let _ = save_image(&image, &path);
+                if let Some(path) = build_save_dialog(&initial_dir).save_file()
+                    && let Err(error) = save_image(&image, &path)
+                {
+                    show_capture_error(error);
                 }
             });
         }
         OverlayOutcome::Pin(image) => {
-            let _ = spawn_pin_window(&image);
+            spawn_pin_window(&image)?;
         }
         OverlayOutcome::RecordRegion(sel) => {
-            let _ = spawn_self_detached(&[
-                "--record-region".to_string(),
-                sel.x.to_string(),
-                sel.y.to_string(),
-                sel.width.to_string(),
-                sel.height.to_string(),
-            ]);
+            spawn_region_recording(sel)?;
         }
     }
+    Ok(())
+}
+
+fn show_capture_error(error: anyhow::Error) {
+    rfd::MessageDialog::new()
+        .set_title("Shutterpane")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(format!("{error:#}"))
+        .show();
 }
 
 struct TrayOverlayApp {
@@ -810,7 +823,9 @@ impl eframe::App for TrayOverlayApp {
 
         if !matches!(outcome, OverlayOutcome::None) {
             let _ = self.close_active_overlay(&ctx);
-            dispatch_tray_outcome(outcome, self.settings.clone());
+            if let Err(error) = dispatch_tray_outcome(outcome, self.settings.clone()) {
+                show_capture_error(error);
+            }
         }
     }
 }
@@ -1197,7 +1212,7 @@ fn run_render_review(
     let (w, h, decorations) = match scenario.as_str() {
         "overlay" => (1240.0, 740.0, false),
         "hud" => (340.0, 48.0, false),
-        _ => (650.0, 585.0, true),
+        _ => (650.0, 620.0, true),
     };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -1233,7 +1248,6 @@ fn run_render_review(
                         session: None,
                         hud: None,
                         elapsed: 14.2,
-                        fragments: 7,
                         phase: "recording".into(),
                         source_label: "Area 960 × 540".into(),
                         audio_label: "Off".into(),
@@ -1249,7 +1263,6 @@ fn run_render_review(
                         session: None,
                         hud: None,
                         elapsed: 14.2,
-                        fragments: 7,
                         phase: "recording".into(),
                         source_label: "Area 960 × 540".into(),
                         audio_label: "Mic".into(),
@@ -1420,8 +1433,6 @@ impl ShutterpaneApp {
         initial_record_region: Option<SelectionRect>,
     ) -> Self {
         let repo_root = resolve_repo_root();
-        let window_titles = platform::visible_window_titles();
-        let selected_window = window_titles.first().cloned().unwrap_or_default();
         let status = if repo_root.is_some() {
             StatusBanner {
                 level: StatusLevel::Neutral,
@@ -1443,8 +1454,8 @@ impl ShutterpaneApp {
             pending_initial_region: initial_record_region,
             review_overlay: None,
             record_source: RecordSource::Area,
-            window_titles,
-            selected_window,
+            window_titles: Vec::new(),
+            selected_window: String::new(),
             recording: None,
             status,
             recent: Vec::new(),
@@ -1466,7 +1477,6 @@ impl ShutterpaneApp {
         self.root_hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        let _ = platform::show_window_by_title("Shutterpane");
         ctx.request_repaint();
     }
 
@@ -1636,9 +1646,8 @@ impl ShutterpaneApp {
         };
         let mut hud_stop = false;
         if let Some(hud) = &rec.hud {
-            while hud.stop_rx.try_recv().is_ok() {
-                hud_stop = true;
-            }
+            // Never leave an invisible recorder running if the controls exit.
+            hud_stop = !matches!(hud.stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         }
 
         let mut drained = Vec::new();
@@ -1665,7 +1674,6 @@ impl ShutterpaneApp {
                     completed_fragments,
                 } => {
                     rec.elapsed = elapsed;
-                    rec.fragments = completed_fragments;
                     let noun = if completed_fragments == 1 {
                         "segment"
                     } else {
@@ -1678,6 +1686,7 @@ impl ShutterpaneApp {
                     hud_dirty = true;
                 }
                 RecorderEvent::State(state) => {
+                    rec.stopping = true;
                     rec.phase = state.clone();
                     let label = match state.as_str() {
                         "verifying" => "Checking audio and video…",
@@ -1810,11 +1819,8 @@ impl ShutterpaneApp {
             .unwrap_or("Off")
             .to_string();
 
-        if source == "desktop" && region.is_none() {
-            self.hide_hub(ctx);
-        } else {
-            self.show_hub(ctx);
-        }
+        // A selected area can overlap the hub just as a full display can.
+        self.hide_hub(ctx);
 
         let req = RecordStartRequest {
             repo_root,
@@ -1831,15 +1837,15 @@ impl ShutterpaneApp {
                     session: Some(session),
                     hud: None,
                     elapsed: 0.0,
-                    fragments: 0,
                     phase: "preparing".into(),
                     source_label: source_label.clone(),
                     audio_label,
                     stopping: false,
                 };
                 let hud_pos = recording_hud_position(region);
-                if let Ok(hud) = HudProcess::spawn(hud_pos, &rec.hud_state()) {
-                    rec.hud = Some(hud);
+                match HudProcess::spawn(hud_pos, &rec.hud_state()) {
+                    Ok(hud) => rec.hud = Some(hud),
+                    Err(_) => self.show_hub(ctx), // Keep Stop accessible.
                 }
                 self.recording = Some(rec);
                 self.status = StatusBanner {
@@ -1973,9 +1979,10 @@ impl ShutterpaneApp {
 
     fn show_hub_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(18)))
-            .show(ui, |ui| {
+            .show(ui, |ui| scroll.show(ui, |ui| {
                 // Header strip: brand icon + title + Capture Delay.
                 ui.horizontal(|ui| {
                     let icon_rect = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover()).0;
@@ -2023,7 +2030,6 @@ impl ShutterpaneApp {
                     ) {
                         self.trigger_capture(&ctx, OverlayMode::Capture, false);
                     }
-                    ui.add_space(8.0);
                     if hero_button(
                         ui,
                         vec2(secondary_w, 54.0),
@@ -2192,7 +2198,7 @@ impl ShutterpaneApp {
                                         RichText::new(truncate_label(&self.status.text, 56))
                                             .size(12.5)
                                             .color(INK),
-                                    );
+                                    ).on_hover_text(&self.status.text);
                                     if let Some(rec) = &self.recording {
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             ui.label(
@@ -2261,7 +2267,7 @@ impl ShutterpaneApp {
                                 }
                             }
 
-                            if ui
+                            if is_recording && ui
                                 .add_enabled(
                                     self.recording.as_ref().is_some_and(|r| !r.stopping),
                                     egui::Button::new("Stop").min_size(vec2(76.0, 32.0)),
@@ -2370,8 +2376,12 @@ impl ShutterpaneApp {
                                         },
                                         CORAL,
                                     );
-                                    ui.label(RichText::new(&item.label).size(12.5).color(INK));
-                                    ui.label(RichText::new(&item.detail).size(11.5).color(MUTED));
+                                    let name = truncate_middle(&item.label, 32);
+                                    ui.label(RichText::new(name).size(12.5).color(INK))
+                                        .on_hover_text(&item.label);
+                                    if ui.available_width() > 350.0 {
+                                        ui.label(RichText::new(&item.detail).size(11.5).color(MUTED));
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(p) = &item.path {
                                             if ui.small_button("Folder").clicked() {
@@ -2400,7 +2410,7 @@ impl ShutterpaneApp {
                             }
                         }
                     });
-            });
+            }));
     }
 }
 
@@ -2458,7 +2468,7 @@ impl eframe::App for ShutterpaneApp {
                                 .map(ActiveRecording::hud_state)
                                 .unwrap_or(HudState {
                                     elapsed: 14.2,
-                                    fragments: 7,
+                                    phase: "recording".into(),
                                     audio_label: "Mic".into(),
                                     stopping: false,
                                 });
@@ -2530,7 +2540,7 @@ fn draw_recording_hud_pill(ui: &mut egui::Ui, hud: &HudState) -> bool {
                 ui.painter().circle_filled(
                     dot.center(),
                     5.0,
-                    if hud.stopping { AMBER } else { CRIMSON },
+                    if hud.stopping || hud.phase != "recording" { AMBER } else { CRIMSON },
                 );
                 ui.label(
                     RichText::new(format_elapsed(hud.elapsed))
@@ -2538,8 +2548,15 @@ fn draw_recording_hud_pill(ui: &mut egui::Ui, hud: &HudState) -> bool {
                         .strong()
                         .color(INK),
                 );
+                let status = match hud.phase.as_str() {
+                    "verifying" => "Checking video…".to_owned(),
+                    "publishing" => "Saving…".to_owned(),
+                    _ if hud.stopping => "Finishing…".to_owned(),
+                    "recording" => format!("Audio: {}", hud.audio_label),
+                    _ => "Starting…".to_owned(),
+                };
                 ui.label(
-                    RichText::new(format!("{} seg · {}", hud.fragments, hud.audio_label))
+                    RichText::new(status)
                         .size(12.0)
                         .color(MUTED),
                 );
@@ -2666,8 +2683,8 @@ fn folder_row(ui: &mut egui::Ui, label: &str, path: &Path, browse_clicked: &mut 
             .corner_radius(6)
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 134.0).max(160.0));
-                ui.label(RichText::new(display).size(12.0).color(INK))
+                ui.set_width((ui.available_width() - 154.0).max(100.0));
+                ui.add(egui::Label::new(RichText::new(display).size(12.0).color(INK)).truncate())
                     .on_hover_text(path.display().to_string());
             });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

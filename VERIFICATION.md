@@ -1,18 +1,22 @@
 # Verification
 
-## Shutterpane desktop app and recording bridge
+Run the following checks from the checkout with FFmpeg and FFprobe on PATH.
 
-- Rust unit tests (`cargo test --locked --lib`) verify selection clamping, move, all eight resize handles, inverted drag normalization, Shift angle/aspect snapping, undo/redo/delete, hit-testing, 1:1 physical-pixel cropping, composite rendering across blur, highlight, pen, arrow, rectangle, ellipse, step badges, and Unicode text, unique non-overwriting paths, and clipboard image round-trips.
-- Cross-platform Rust compilation (`cargo check --locked --all-targets` and `cargo test --locked --lib`) targets Windows, Linux, and macOS.
-- Windows live verification exercised:
-  - `Shutterpane.exe --render-review` inspection of the Desktop Hub (`docs/screenshots/shutterpane-hub.png`), capture & markup overlay (`docs/screenshots/shutterpane-overlay.png`), active recording state (`docs/screenshots/shutterpane-recording.png`), and floating HUD pill (`docs/screenshots/shutterpane-hud.png`).
-  - Live `screen screenshot` verification confirming exact `1920x1080` physical pixel dimensions under 125% DPI scaling.
-  - Live `record-bridge` 640x360 desktop-region recording stopped cleanly via stdin `"stop\n"`, producing a decoded H.264 MP4 with zero leftover encoder processes.
+```powershell
+cargo check --locked --all-targets
+cargo test --locked --lib
+py -3.12 -X utf8 -m unittest discover -s tests -v
+```
 
-## Shared CLI, annotations, recovery, and review bundles
+The Rust tests cover selection geometry, pixel-accurate cropping and compositing, and protection against overwriting screenshots. CI builds the Rust code on Windows, Linux and macOS. Desktop capture requires Windows.
 
-- All 61 Python unit tests (`python -X utf8 -m unittest discover -s tests -v`) pass against generated synthetic FFmpeg/System.Drawing fixtures and portable temp directories (`SCREEN_TEST_ARTIFACTS` / system temp):
-  - Capture contracts: non-overwrite safety, exact window matching, virtual desktop bounds validation, Unicode media probing, and failed-encoder handling.
-  - Recording flow and recovery (`docs/RECORDING_RECOVERY.md`): fragmented H.264 writing, `SessionLock` mutual exclusion, `record-bridge` JSON-line control and EOF shutdown, forced encoder termination recovery, PCM WAV header repair, audio-duration clamping, and full-decode verification.
-  - Saved-media annotations (`ANNOTATIONS.md`): crop-relative coordinates, highlights, arrows, text, shapes, symbols, static image zoom, timed video zoom windows, audio preservation, and explicit mute.
-  - Review bundles and chat previews (`HANDOFFS.md`): ordered manifests, HTML escaping, path boundary enforcement, and exact payload byte limits.
+The Windows Python suite uses generated media to exercise file preservation, default audio privacy, recording stop and recovery, Unicode paths, annotations, and review path and HTML safety. Set `SCREEN_TEST_ARTIFACTS` to choose a temporary output directory.
+
+## Live Windows check
+
+1. Open a moving test pattern. Set audio to Off and select a temporary output folder. Press Print Screen, drag a 640 × 360 box across the usual hub position, and use Quick Save. Check the PNG dimensions and edges.
+2. Repeat the selection and choose Record. Wait for the red indicator. Click Stop after a few seconds. Check that the hub returns with a playable file.
+3. Repeat from the desktop shortcut using Select Area & Record. Inspect the first, middle and last frames for motion, correct framing, and any visible hub or controls. Check the whole file with `ffmpeg -v error -xerror -i clip.mp4 -f null -`.
+4. Restore the original folders and audio settings. Check that Escape dismisses the overlay and no test encoder remains running.
+
+For reproducible UI screenshots, run `Shutterpane.exe --render-review hub hub.png`. The other views are `overlay`, `recording` and `hud`. These use sample content. Only the live check exercises the recording pipeline.
