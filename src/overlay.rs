@@ -1,12 +1,12 @@
 use crate::{
     annotations::{
-        ALL_HANDLES, Annotation, AnnotationDocument, ResizeHandle, SelectionRect, Tool,
+        ALL_HANDLES, HighlightStyle, MaskStyle, Annotation, AnnotationDocument, ResizeHandle, SelectionRect, Tool,
         snap_endpoint, wrap_text_lines,
     },
     icons::{self, Icon},
     platform::CapturedDesktop,
     render::{FontCache, composite_selection},
-    settings::{AppSettings, COLOR_PALETTE},
+    settings::{AppSettings, PALETTE, TEXT_INK, TEXT_BG, HIGHLIGHT, DEFAULT_COLOR},
 };
 use anyhow::Result;
 use egui::{
@@ -15,22 +15,13 @@ use egui::{
 };
 use image::RgbaImage;
 
-const INK_PRESETS: &[([u8; 3], &str)] = &[
-    ([255, 255, 255], "White ink"),
-    ([20, 24, 31], "Dark ink"),
-    ([255, 59, 48], "Red ink"),
-    ([255, 214, 10], "Amber ink"),
-    ([48, 209, 88], "Emerald ink"),
-    ([10, 132, 255], "Cobalt ink"),
-];
-
-const FILL_PRESETS: &[([u8; 3], &str)] = &[
-    ([16, 15, 22], "Charcoal fill"),
-    ([248, 246, 242], "Cream fill"),
-    ([255, 59, 48], "Red fill"),
-    ([255, 214, 10], "Amber fill"),
-    ([48, 209, 88], "Emerald fill"),
-    ([10, 132, 255], "Cobalt fill"),
+const ACCENT: Color32 = Color32::from_rgb(97, 226, 198);
+const TEXT_THEMES: &[(&str, [u8; 4], [u8; 4])] = &[
+    ("Midnight", TEXT_INK, TEXT_BG),
+    ("Paper", [21, 28, 41, 255], [252, 251, 247, 248]),
+    ("Mint", [5, 49, 42, 255], [158, 247, 214, 248]),
+    ("Honey", [61, 35, 7, 255], [255, 222, 130, 248]),
+    ("Rose", [74, 14, 36, 255], [255, 191, 208, 248]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +96,7 @@ enum DragAction {
 enum ActivePopover {
     None,
     Color,
+    Fill,
     Size,
 }
 
@@ -114,6 +106,7 @@ enum StyleTarget {
     Text,
     Shape,
     Highlighter,
+    Redact,
 }
 
 pub struct OverlayState {
@@ -130,6 +123,12 @@ pub struct OverlayState {
     pub shape_fill_enabled: bool,
     pub shape_fill_color: [u8; 4],
     pub highlighter_alpha: u8,
+    text_ink: [u8; 4],
+    highlight_color: [u8; 4],
+    highlight_style: HighlightStyle,
+    mask_style: MaskStyle,
+    palette: [[u8; 4]; 8],
+    custom_color: PickerColor,
     texture: Option<TextureHandle>,
     texture_uploaded: bool,
     drag: Option<DragAction>,
@@ -162,6 +161,12 @@ impl OverlayState {
             shape_fill_enabled: settings.shape_fill_enabled,
             shape_fill_color: settings.shape_fill_color,
             highlighter_alpha: settings.highlighter_alpha,
+            text_ink: settings.text_ink,
+            highlight_color: settings.highlight_color,
+            highlight_style: settings.highlight_style,
+            mask_style: settings.mask_style,
+            palette: settings.palette,
+            custom_color: PickerColor::new(settings.default_color),
             texture: None,
             texture_uploaded: false,
             drag: None,
@@ -174,7 +179,7 @@ impl OverlayState {
             size_pill_rect: None,
             style_bar_rect: None,
             text_editor_rect: None,
-            last_action_w: 396.0,
+            last_action_w: 420.0,
             last_style_w: 440.0,
         }
     }
@@ -198,11 +203,17 @@ impl OverlayState {
         settings.shape_fill_enabled = self.shape_fill_enabled;
         settings.shape_fill_color = self.shape_fill_color;
         settings.highlighter_alpha = self.highlighter_alpha;
+        settings.text_ink = self.text_ink;
+        settings.highlight_color = self.highlight_color;
+        settings.highlight_style = self.highlight_style;
+        settings.mask_style = self.mask_style;
+        settings.palette = self.palette;
     }
 
     fn ensure_texture(&mut self, ctx: &egui::Context) -> &TextureHandle {
         if !self.texture_uploaded || self.texture.is_none() {
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            // Desktop pixels are opaque. Skip alpha conversion for the entire screen.
+            let color_image = egui::ColorImage::from_rgba_premultiplied(
                 [self.desktop.width as usize, self.desktop.height as usize],
                 self.desktop.pixels.as_raw(),
             );
@@ -274,6 +285,9 @@ impl OverlayState {
     }
 
     fn export_selection(&mut self, fonts: &FontCache) -> Result<RgbaImage> {
+        if matches!(self.drag, Some(DragAction::DrawAnnotation { .. })) {
+            anyhow::bail!("Finish drawing before exporting");
+        }
         self.commit_text_draft();
         let sel = self.current_selection_or_desktop();
         composite_selection(
@@ -319,7 +333,7 @@ impl OverlayState {
             self.doc.push(item);
         }
         self.font_size = draft.font_size;
-        self.color = draft.color;
+        self.text_ink = draft.color;
         self.text_bg_enabled = draft.bg_color.is_some();
         if let Some(bg) = draft.bg_color {
             self.text_bg_color = bg;
@@ -341,7 +355,7 @@ impl OverlayState {
         let sel = self.current_selection_or_desktop();
         let clamped_w = max_width.clamp(48.0, (sel.right() as f32 - pos[0] - 8.0).max(48.0));
         self.tool = Tool::Text;
-        self.color = color;
+        self.text_ink = color;
         self.font_size = font_size;
         self.text_bg_enabled = bg_color.is_some();
         if let Some(bg) = bg_color {
@@ -373,7 +387,7 @@ impl OverlayState {
             pos: [x, y],
             max_width,
             text: String::new(),
-            color: self.color,
+            color: self.text_ink,
             font_size: self.font_size,
             bg_color: self.text_bg_enabled.then_some(self.text_bg_color),
             just_opened: true,
@@ -409,6 +423,11 @@ impl OverlayState {
 
         let mut outcome = OverlayOutcome::None;
         let started_with_text_draft = self.text_draft.is_some();
+        // Finish a rapid drag before handling shortcuts from the same frame.
+        let handled_drag = self.drag.is_some() && !started_with_text_draft;
+        if handled_drag {
+            self.handle_canvas_pointer(&ctx, screen);
+        }
 
         // Keyboard shortcuts and scroll resizing.
         let mut shortcut_action: Option<OverlayOutcome> = None;
@@ -462,9 +481,9 @@ impl OverlayState {
                 match self.export_selection(fonts) {
                     Ok(img) => {
                         shortcut_action = Some(if shift {
-                            OverlayOutcome::QuickSave(img)
-                        } else {
                             OverlayOutcome::SaveDialog(img)
+                        } else {
+                            OverlayOutcome::QuickSave(img)
                         });
                     }
                     Err(err) => self.error_banner = Some(err.to_string()),
@@ -562,8 +581,16 @@ impl OverlayState {
             return act;
         }
 
+        // Use the current pointer sample for the first drag, before painting.
+        // Once tools exist they still get first refusal on a new click.
+        let selecting = self.selection.is_none()
+            || matches!(self.drag, Some(DragAction::NewSelection { .. }));
+        if selecting && !handled_drag {
+            self.handle_canvas_pointer(&ctx, screen);
+        }
+
         // Paint dimming veil around selection.
-        let veil = Color32::from_rgba_unmultiplied(12, 11, 16, 148);
+        let veil = Color32::from_rgba_unmultiplied(11, 14, 20, 166);
         if let Some(sel) = self.selection {
             let sel_ui = self.sel_to_ui(screen, sel);
             painter.rect_filled(
@@ -605,7 +632,7 @@ impl OverlayState {
             }
 
             // Selection frame & 8 resize handles.
-            let border = Color32::from_rgb(255, 180, 155);
+            let border = Color32::from_rgb(102, 247, 211);
             painter.rect_stroke(
                 sel_ui,
                 0.0,
@@ -637,7 +664,7 @@ impl OverlayState {
                 .fixed_pos(badge_pos)
                 .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(24, 22, 31, 232))
+                        .fill(Color32::from_rgba_unmultiplied(20, 25, 33, 232))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(65, 58, 82)))
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(8, 4))
@@ -646,7 +673,7 @@ impl OverlayState {
                                 egui::Label::new(
                                     RichText::new(badge_text)
                                         .font(FontId::monospace(12.0))
-                                        .color(Color32::from_rgb(245, 241, 236)),
+                                        .color(Color32::from_rgb(242, 245, 249)),
                                 )
                                 .extend(),
                             );
@@ -690,18 +717,18 @@ impl OverlayState {
                 .anchor(Align2::CENTER_TOP, vec2(0.0, 22.0))
                 .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(24, 22, 31, 238))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(78, 70, 96)))
+                        .fill(Color32::from_rgba_unmultiplied(20, 25, 33, 238))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(64, 76, 91)))
                         .corner_radius(99)
                         .inner_margin(Margin::symmetric(16, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let icon_rect = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover()).0;
-                                icons::draw(ui.painter(), icon_rect, Icon::Viewfinder, Color32::from_rgb(245, 241, 236));
+                                icons::draw(ui.painter(), icon_rect, Icon::Viewfinder, Color32::from_rgb(242, 245, 249));
                                 ui.label(
                                     RichText::new(hint)
                                         .size(13.0)
-                                        .color(Color32::from_rgb(245, 241, 236)),
+                                        .color(Color32::from_rgb(242, 245, 249)),
                                 );
                             });
                         });
@@ -730,7 +757,9 @@ impl OverlayState {
         if !matches!(outcome, OverlayOutcome::None) || started_with_text_draft || ending_with_text_draft {
             return outcome;
         }
-        self.handle_canvas_pointer(&ctx, screen);
+        if !selecting && !handled_drag {
+            self.handle_canvas_pointer(&ctx, screen);
+        }
         outcome
     }
 
@@ -745,6 +774,7 @@ impl OverlayState {
                 Annotation::Text { .. } => StyleTarget::Text,
                 Annotation::Rect { .. } | Annotation::Ellipse { .. } => StyleTarget::Shape,
                 Annotation::Highlighter { .. } => StyleTarget::Highlighter,
+                Annotation::Blur { .. } => StyleTarget::Redact,
                 _ => StyleTarget::None,
             };
         }
@@ -752,8 +782,124 @@ impl OverlayState {
             Tool::Text => StyleTarget::Text,
             Tool::Rect | Tool::Ellipse => StyleTarget::Shape,
             Tool::Highlighter => StyleTarget::Highlighter,
+            Tool::Blur => StyleTarget::Redact,
             _ => StyleTarget::None,
         }
+    }
+
+    fn active_ink(&self) -> [u8; 4] {
+        if let Some(d) = &self.text_draft {
+            return d.color;
+        }
+        if let Some(mark) = self.doc.selected.and_then(|i| self.doc.items.get(i))
+            && let Some(mut ink) = mark.ink()
+        {
+            ink[3] = 255;
+            return ink;
+        }
+        match self.tool {
+            Tool::Text => self.text_ink,
+            Tool::Highlighter => self.highlight_color,
+            _ => self.color,
+        }
+    }
+
+    fn open_palette(&mut self, target: ActivePopover, mut color: [u8; 4]) {
+        color[3] = 255;
+        self.custom_color = PickerColor::new(color);
+        self.popover = if self.popover == target { ActivePopover::None } else { target };
+    }
+
+    fn apply_color(&mut self, rgba: [u8; 4]) {
+        let target = self.style_target();
+        let fill = self.popover == ActivePopover::Fill;
+        let mut next = rgba;
+        if fill {
+            let bg = if target == StyleTarget::Text { &mut self.text_bg_color } else { &mut self.shape_fill_color };
+            next[3] = bg[3];
+            *bg = next;
+        } else {
+            match target {
+                StyleTarget::Text => self.text_ink = rgba,
+                StyleTarget::Highlighter => self.highlight_color = rgba,
+                _ => self.color = rgba,
+            }
+        }
+        if let Some(d) = &mut self.text_draft {
+            if fill {
+                next[3] = d.bg_color.unwrap_or(next)[3];
+                d.bg_color = Some(next);
+            } else {
+                d.color = next;
+            }
+            d.just_opened = true;
+        } else if let Some(i) = self.doc.selected {
+            self.doc.snapshot();
+            if let Some(item) = self.doc.items.get_mut(i) {
+                match item {
+                    Annotation::Text { bg_color: bg, .. } | Annotation::Ellipse { fill: bg, .. }
+                    | Annotation::Rect { fill: bg, .. } if fill => {
+                        next[3] = bg.unwrap_or(next)[3];
+                        *bg = Some(next);
+                    }
+                    _ if !fill => {
+                        if let Some(color) = item.ink() { next[3] = color[3]; }
+                        item.set_color(next);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.popover = ActivePopover::None;
+    }
+
+    fn palette_ui(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(224.0);
+        ui.spacing_mut().item_spacing = vec2(4.0, 7.0);
+        ui.horizontal(|ui| {
+            ui.label(if self.popover == ActivePopover::Fill { "Fill color" } else { "Ink color" });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Reset").on_hover_text("Restore the original palette and default colors").clicked() {
+                    self.palette = PALETTE;
+                    self.color = DEFAULT_COLOR;
+                    self.highlight_color = HIGHLIGHT;
+                    self.text_ink = TEXT_INK;
+                    self.text_bg_color = TEXT_BG;
+                    self.text_bg_enabled = true;
+                    self.shape_fill_color = [255, 59, 48, 72];
+                    let next = match (self.popover, self.style_target()) {
+                        (ActivePopover::Fill, StyleTarget::Text) => TEXT_BG,
+                        (ActivePopover::Fill, _) => self.shape_fill_color,
+                        (_, StyleTarget::Text) => TEXT_INK,
+                        (_, StyleTarget::Highlighter) => HIGHLIGHT,
+                        _ => DEFAULT_COLOR,
+                    };
+                    self.apply_color(next);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            for rgba in self.palette {
+                if mini_swatch(ui, rgba, rgba == self.custom_color.color().to_array(), "Apply color") {
+                    self.apply_color(rgba);
+                }
+            }
+        });
+        ui.separator();
+        self.custom_color.show(ui);
+        ui.horizontal(|ui| {
+            let rgba = self.custom_color.color().to_array();
+            let swatch = ui.allocate_space(vec2(24.0, 24.0)).1;
+            ui.painter().rect_filled(swatch, 5, self.custom_color.color());
+            ui.monospace(format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]));
+            if ui.button("Add").on_hover_text("Add to the front of the palette and apply").clicked() {
+                let idx = self.palette.iter().position(|v| *v == rgba).unwrap_or(7);
+                self.palette[..=idx].rotate_right(1);
+                self.palette[0] = rgba;
+                self.apply_color(rgba);
+            }
+            if ui.button("Apply").clicked() { self.apply_color(rgba); }
+        });
     }
 
     fn show_style_bar(&mut self, ctx: &egui::Context, screen: Rect, sel_ui: Rect) {
@@ -763,7 +909,7 @@ impl OverlayState {
             return;
         }
 
-        let bar_h = 32.0;
+        let bar_h = 44.0;
         let est_w = self.style_bar_rect.map(|r| r.width()).unwrap_or(self.last_style_w);
         let bar_y = if sel_ui.top() >= bar_h + 14.0 {
             sel_ui.top() - bar_h - 10.0
@@ -787,8 +933,8 @@ impl OverlayState {
             .fixed_pos(pos2(bar_x, bar_y))
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(28, 26, 36, 246))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(78, 70, 96)))
+                    .fill(Color32::from_rgba_unmultiplied(25, 30, 38, 246))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(64, 76, 91)))
                     .corner_radius(9)
                     .inner_margin(Margin::symmetric(6, 3))
                     .show(ui, |ui| {
@@ -804,12 +950,12 @@ impl OverlayState {
                                         .filter(|&i| matches!(self.doc.items.get(i), Some(Annotation::Text { .. })));
 
                                     if self.text_draft.is_some() {
-                                        if ui.small_button("Done").clicked() {
+                                        if ui.button("Done").clicked() {
                                             commit_draft_now = true;
                                         }
                                         ui.separator();
                                     } else if let Some(idx) = selected_text_idx {
-                                        if ui.small_button("Edit").clicked() {
+                                        if ui.button("Edit").clicked() {
                                             open_edit_idx = Some(idx);
                                         }
                                         ui.separator();
@@ -830,7 +976,7 @@ impl OverlayState {
                                         } else {
                                             (
                                                 self.font_size,
-                                                self.color,
+                                                self.text_ink,
                                                 self.text_bg_enabled.then_some(self.text_bg_color),
                                             )
                                         };
@@ -839,7 +985,7 @@ impl OverlayState {
                                     let mut snapshot_needed = false;
                                     let mut refocus_draft = false;
 
-                                    if ui.small_button("−").clicked() {
+                                    if ui.button("−").clicked() {
                                         snapshot_needed = true;
                                         cur_sz = (cur_sz - 2.0).clamp(12.0, 96.0);
                                         changed_text = true;
@@ -848,9 +994,9 @@ impl OverlayState {
                                     ui.label(
                                         RichText::new(format!("{}pt", cur_sz.round() as i32))
                                             .font(FontId::monospace(11.0))
-                                            .color(Color32::from_rgb(245, 241, 236)),
+                                            .color(Color32::from_rgb(242, 245, 249)),
                                     );
-                                    if ui.small_button("+").clicked() {
+                                    if ui.button("+").clicked() {
                                         snapshot_needed = true;
                                         cur_sz = (cur_sz + 2.0).clamp(12.0, 96.0);
                                         changed_text = true;
@@ -858,20 +1004,25 @@ impl OverlayState {
                                     }
                                     ui.separator();
 
-                                    for &(rgb, tip) in INK_PRESETS {
-                                        let active = cur_ink[0] == rgb[0]
-                                            && cur_ink[1] == rgb[1]
-                                            && cur_ink[2] == rgb[2];
-                                        if mini_swatch(ui, [rgb[0], rgb[1], rgb[2], 255], active, tip)
-                                        {
-                                            snapshot_needed = true;
-                                            cur_ink = [rgb[0], rgb[1], rgb[2], cur_ink[3].max(16)];
+                                    for &(tip, ink, bg) in TEXT_THEMES {
+                                        let (r, response) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+                                        ui.painter().rect_filled(r.shrink(2.0), 5, to_color32(bg));
+                                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(14.0), to_color32(ink));
+                                        if cur_ink == ink && cur_bg == Some(bg) {
+                                            ui.painter().rect_stroke(r, 6, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                                        }
+                                        if response.on_hover_text(tip).clicked() {
+                                            cur_ink = ink;
+                                            cur_bg = Some(bg);
                                             changed_text = true;
+                                            snapshot_needed = true;
                                             refocus_draft = true;
                                         }
                                     }
                                     ui.separator();
-
+                                    if mini_swatch(ui, cur_ink, false, "Text color") {
+                                        self.open_palette(ActivePopover::Color, cur_ink);
+                                    }
                                     let mut fill_on = cur_bg.is_some();
                                     if ui
                                         .selectable_label(fill_on, "Fill")
@@ -896,17 +1047,8 @@ impl OverlayState {
                                     }
 
                                     if let Some(mut bg) = cur_bg {
-                                        for &(rgb, tip) in FILL_PRESETS {
-                                            let active = bg[0] == rgb[0]
-                                                && bg[1] == rgb[1]
-                                                && bg[2] == rgb[2];
-                                            if mini_swatch(ui, [rgb[0], rgb[1], rgb[2], 255], active, tip)
-                                            {
-                                                snapshot_needed = true;
-                                                bg = [rgb[0], rgb[1], rgb[2], bg[3].max(20)];
-                                                changed_text = true;
-                                                refocus_draft = true;
-                                            }
+                                        if mini_swatch(ui, bg, false, "Fill color") {
+                                            self.open_palette(ActivePopover::Fill, bg);
                                         }
                                         let mut pct = ((bg[3] as f32 / 255.0) * 100.0).round() as u32;
                                         ui.spacing_mut().slider_width = 58.0;
@@ -932,7 +1074,7 @@ impl OverlayState {
 
                                     if changed_text {
                                         self.font_size = cur_sz;
-                                        self.color = cur_ink;
+                                        self.text_ink = cur_ink;
                                         self.text_bg_enabled = cur_bg.is_some();
                                         if let Some(bg) = cur_bg {
                                             self.text_bg_color = bg;
@@ -987,7 +1129,7 @@ impl OverlayState {
                                     let mut changed_shape = false;
                                     let mut snapshot_needed = false;
 
-                                    if ui.small_button("−").clicked() {
+                                    if ui.button("−").clicked() {
                                         snapshot_needed = true;
                                         cur_stroke = (cur_stroke - 1.0).clamp(1.0, 24.0);
                                         changed_shape = true;
@@ -995,9 +1137,9 @@ impl OverlayState {
                                     ui.label(
                                         RichText::new(format!("{}px", cur_stroke.round() as i32))
                                             .font(FontId::monospace(11.0))
-                                            .color(Color32::from_rgb(245, 241, 236)),
+                                            .color(Color32::from_rgb(242, 245, 249)),
                                     );
-                                    if ui.small_button("+").clicked() {
+                                    if ui.button("+").clicked() {
                                         snapshot_needed = true;
                                         cur_stroke = (cur_stroke + 1.0).clamp(1.0, 24.0);
                                         changed_shape = true;
@@ -1026,16 +1168,8 @@ impl OverlayState {
                                     }
 
                                     if let Some(mut fc) = cur_fill {
-                                        for &(rgb, tip) in FILL_PRESETS {
-                                            let active = fc[0] == rgb[0]
-                                                && fc[1] == rgb[1]
-                                                && fc[2] == rgb[2];
-                                            if mini_swatch(ui, [rgb[0], rgb[1], rgb[2], 255], active, tip)
-                                            {
-                                                snapshot_needed = true;
-                                                fc = [rgb[0], rgb[1], rgb[2], fc[3].max(24)];
-                                                changed_shape = true;
-                                            }
+                                        if mini_swatch(ui, fc, false, "Fill color") {
+                                            self.open_palette(ActivePopover::Fill, fc);
                                         }
                                         let mut pct = ((fc[3] as f32 / 255.0) * 100.0).round() as u32;
                                         ui.spacing_mut().slider_width = 58.0;
@@ -1077,10 +1211,52 @@ impl OverlayState {
                                         }
                                     }
                                 }
+                                StyleTarget::Redact => {
+                                    let selected = self.doc.selected;
+                                    let current = match selected.and_then(|i| self.doc.items.get(i)) {
+                                        Some(Annotation::Blur { style, .. }) => *style,
+                                        _ => self.mask_style,
+                                    };
+                                    for (mode, label, tip) in [
+                                        (MaskStyle::Noise, "Noise", "Replace pixels with a random opaque pattern"),
+                                        (MaskStyle::Solid, "Solid", "Replace pixels with solid charcoal"),
+                                        (MaskStyle::Mosaic, "Mosaic", "Visual effect only. Text may be recoverable."),
+                                    ] {
+                                        if ui.selectable_label(current == mode, label).on_hover_text(tip).clicked() {
+                                            self.mask_style = mode;
+                                            if let Some(i) = selected {
+                                                self.doc.snapshot();
+                                                if let Some(Annotation::Blur { style, block_size, .. }) = self.doc.items.get_mut(i) {
+                                                    *style = mode;
+                                                    *block_size = if mode == MaskStyle::Mosaic { 14 } else { 6 };
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if current == MaskStyle::Mosaic {
+                                        ui.colored_label(Color32::from_rgb(255, 190, 105), "Not private");
+                                    }
+                                }
                                 StyleTarget::Highlighter => {
                                     let selected_hl = self.doc.selected.filter(|&i| {
                                         matches!(self.doc.items.get(i), Some(Annotation::Highlighter { .. }))
                                     });
+                                    let current = match selected_hl.and_then(|i| self.doc.items.get(i)) {
+                                        Some(Annotation::Highlighter { style, .. }) => *style,
+                                        _ => self.highlight_style,
+                                    };
+                                    for (mode, name) in [(HighlightStyle::Line, "Line"), (HighlightStyle::Box, "Box"), (HighlightStyle::Freehand, "Freehand")] {
+                                        if ui.selectable_label(current == mode, name).clicked() {
+                                            self.highlight_style = mode;
+                                            if let Some(idx) = selected_hl {
+                                                self.doc.snapshot();
+                                                if let Some(Annotation::Highlighter { style, .. }) = self.doc.items.get_mut(idx) {
+                                                    *style = mode;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
                                     let cur_alpha = if let Some(idx) = selected_hl
                                         && let Some(Annotation::Highlighter { color, .. }) =
                                             self.doc.items.get(idx)
@@ -1172,7 +1348,7 @@ impl OverlayState {
                 ui.set_max_width(max_ui_w + 16.0);
                 Frame::new()
                     .fill(fill)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(240, 138, 116)))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(97, 226, 198)))
                     .corner_radius(6)
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
@@ -1233,8 +1409,8 @@ impl OverlayState {
         fonts: &FontCache,
     ) -> OverlayOutcome {
         let mut outcome = OverlayOutcome::None;
-        let rail_w = 40.0;
-        let rail_h = 460.0;
+        let rail_w = 46.0;
+        let rail_h = 596.0;
         let rail_x = if sel_ui.right() + rail_w + 16.0 <= screen.right() {
             sel_ui.right() + 8.0
         } else if sel_ui.left() - rail_w - 16.0 >= screen.left() {
@@ -1251,8 +1427,8 @@ impl OverlayState {
             .fixed_pos(pos2(rail_x, rail_y))
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(28, 26, 36, 244))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(68, 60, 86)))
+                    .fill(Color32::from_rgba_unmultiplied(25, 30, 38, 244))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(61, 71, 84)))
                     .corner_radius(10)
                     .inner_margin(Margin::same(5))
                     .show(ui, |ui| {
@@ -1282,19 +1458,15 @@ impl OverlayState {
                         ui.add_space(2.0);
 
                         // Color swatch button.
-                        let active_c = Color32::from_rgba_unmultiplied(
-                            self.color[0],
-                            self.color[1],
-                            self.color[2],
-                            255,
-                        );
+                        let active_ink = self.active_ink();
+                        let active_c = to_color32(active_ink);
                         let (swatch_rect, swatch_resp) =
-                            ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+                            ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
                         ui.painter().rect_filled(
                             swatch_rect,
                             6.0,
                             if self.popover == ActivePopover::Color {
-                                Color32::from_rgb(56, 48, 74)
+                                Color32::from_rgb(35, 75, 73)
                             } else {
                                 Color32::TRANSPARENT
                             },
@@ -1303,14 +1475,10 @@ impl OverlayState {
                         ui.painter().circle_stroke(
                             swatch_rect.center(),
                             9.0,
-                            Stroke::new(1.2, Color32::from_rgb(245, 241, 236)),
+                            Stroke::new(1.2, Color32::from_rgb(242, 245, 249)),
                         );
-                        if swatch_resp.on_hover_text("Color").clicked() {
-                            self.popover = if self.popover == ActivePopover::Color {
-                                ActivePopover::None
-                            } else {
-                                ActivePopover::Color
-                            };
+                        if swatch_resp.on_hover_text("Choose color").clicked() {
+                            self.open_palette(ActivePopover::Color, active_ink);
                         }
 
                         // Stroke / font size button.
@@ -1327,14 +1495,14 @@ impl OverlayState {
                             format!("{}px", self.stroke.round() as i32)
                         };
                         let (size_rect, size_resp) =
-                            ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(vec2(34.0, 32.0), Sense::click());
                         ui.painter().rect_filled(
                             size_rect,
                             6.0,
                             if self.popover == ActivePopover::Size || size_resp.hovered() {
-                                Color32::from_rgb(52, 46, 68)
+                                Color32::from_rgb(53, 64, 78)
                             } else {
-                                Color32::from_rgb(38, 35, 50)
+                                Color32::from_rgb(38, 46, 57)
                             },
                         );
                         ui.painter().text(
@@ -1342,7 +1510,7 @@ impl OverlayState {
                             Align2::CENTER_CENTER,
                             size_label,
                             FontId::monospace(10.5),
-                            Color32::from_rgb(245, 241, 236),
+                            Color32::from_rgb(242, 245, 249),
                         );
                         if size_resp
                             .on_hover_text("Stroke / text size (or scroll mouse wheel)")
@@ -1390,68 +1558,23 @@ impl OverlayState {
         // Popover next to the tool rail.
         self.popover_rect = None;
         if self.popover != ActivePopover::None {
-            let pop_x = if rail_resp.response.rect.right() + 170.0 <= screen.right() {
+            let pop_x = if rail_resp.response.rect.right() + 264.0 <= screen.right() {
                 rail_resp.response.rect.right() + 8.0
             } else {
-                (rail_resp.response.rect.left() - 170.0).max(screen.left() + 8.0)
+                (rail_resp.response.rect.left() - 264.0).max(screen.left() + 8.0)
             };
-            let pop_y = (rail_resp.response.rect.bottom() - 150.0).max(screen.top() + 8.0);
+            let pop_y = (rail_resp.response.rect.bottom() - 376.0).max(screen.top() + 8.0);
             let pop_resp = egui::Area::new(egui::Id::unique("overlay_popover"))
                 .order(Order::Foreground)
                 .fixed_pos(pos2(pop_x, pop_y))
                 .show(ctx, |ui| {
                     Frame::new()
-                        .fill(Color32::from_rgb(28, 26, 36))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(78, 70, 96)))
+                        .fill(Color32::from_rgb(25, 30, 38))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(64, 76, 91)))
                         .corner_radius(10)
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| match self.popover {
-                            ActivePopover::Color => {
-                                ui.label(RichText::new("Ink color").size(12.0).color(Color32::from_rgb(184, 176, 188)));
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.set_max_width(136.0);
-                                    for &(rgba, name) in COLOR_PALETTE {
-                                        let c = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 255);
-                                        let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                                        ui.painter().circle_filled(r.center(), 10.0, c);
-                                        if self.color[..3] == rgba[..3] {
-                                            ui.painter().circle_stroke(
-                                                r.center(),
-                                                12.0,
-                                                Stroke::new(2.0, Color32::from_rgb(240, 138, 116)),
-                                            );
-                                        }
-                                        if resp.on_hover_text(name).clicked() {
-                                            self.color = rgba;
-                                            if let Some(d) = &mut self.text_draft {
-                                                d.color = rgba;
-                                            } else if let Some(idx) = self.doc.selected
-                                                && idx < self.doc.items.len()
-                                            {
-                                                self.doc.snapshot();
-                                                if let Some(item) = self.doc.items.get_mut(idx) {
-                                                    let next = if matches!(
-                                                        item,
-                                                        Annotation::Highlighter { .. }
-                                                    ) {
-                                                        [
-                                                            rgba[0],
-                                                            rgba[1],
-                                                            rgba[2],
-                                                            self.highlighter_alpha,
-                                                        ]
-                                                    } else {
-                                                        rgba
-                                                    };
-                                                    item.set_color(next);
-                                                }
-                                            }
-                                            self.popover = ActivePopover::None;
-                                        }
-                                    }
-                                });
-                            }
+                            ActivePopover::Color | ActivePopover::Fill => self.palette_ui(ui),
                             ActivePopover::Size => {
                                 let is_text = self.tool.uses_font_size()
                                     || self.text_draft.is_some()
@@ -1518,12 +1641,13 @@ impl OverlayState {
 
         // Horizontal bottom action bar.
         let bar_w = self.action_rect.map(|r| r.width()).unwrap_or(self.last_action_w);
-        let bar_h = 40.0;
+        let bar_h = 46.0;
         let bar_x = (sel_ui.right() - bar_w).clamp(screen.left() + 8.0, (screen.right() - bar_w - 8.0).max(screen.left() + 8.0));
         let bar_y = if sel_ui.bottom() + bar_h + 14.0 <= screen.bottom() {
             sel_ui.bottom() + 8.0
-        } else if sel_ui.top() - bar_h - 14.0 >= screen.top() {
-            sel_ui.top() - bar_h - 8.0
+        } else if sel_ui.top() - bar_h - 68.0 >= screen.top() {
+            // Reserve the first row above the selection for size and style.
+            sel_ui.top() - bar_h - 62.0
         } else {
             (sel_ui.bottom() - bar_h - 10.0).max(screen.top() + 8.0)
         };
@@ -1533,8 +1657,8 @@ impl OverlayState {
             .fixed_pos(pos2(bar_x, bar_y))
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(28, 26, 36, 244))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(68, 60, 86)))
+                    .fill(Color32::from_rgba_unmultiplied(25, 30, 38, 244))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(61, 71, 84)))
                     .corner_radius(10)
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
@@ -1546,15 +1670,15 @@ impl OverlayState {
                                     Err(err) => self.error_banner = Some(err.to_string()),
                                 }
                             }
-                            if action_pill(ui, Icon::Save, "Save…", false, false, "Choose folder & file (Ctrl+S)") {
+                            if action_pill(ui, Icon::Save, "Save", false, false, "Save PNG to your screenshots folder (Ctrl+S)") {
                                 match self.export_selection(fonts) {
-                                    Ok(img) => outcome = OverlayOutcome::SaveDialog(img),
+                                    Ok(img) => outcome = OverlayOutcome::QuickSave(img),
                                     Err(err) => self.error_banner = Some(err.to_string()),
                                 }
                             }
-                            if action_pill(ui, Icon::QuickSave, "Quick", false, false, "Save immediately to Screenshots folder (Ctrl+Shift+S)") {
+                            if action_pill(ui, Icon::QuickSave, "Save as…", false, false, "Choose file and format (Ctrl+Shift+S)") {
                                 match self.export_selection(fonts) {
-                                    Ok(img) => outcome = OverlayOutcome::QuickSave(img),
+                                    Ok(img) => outcome = OverlayOutcome::SaveDialog(img),
                                     Err(err) => self.error_banner = Some(err.to_string()),
                                 }
                             }
@@ -1589,8 +1713,8 @@ impl OverlayState {
         let mut outcome = OverlayOutcome::None;
         self.rail_rect = None;
         self.popover_rect = None;
-        let bar_w = 270.0;
-        let bar_h = 40.0;
+        let bar_w = 292.0;
+        let bar_h = 46.0;
         let bar_x = (sel_ui.right() - bar_w).clamp(screen.left() + 8.0, (screen.right() - bar_w - 8.0).max(screen.left() + 8.0));
         let bar_y = if sel_ui.bottom() + bar_h + 14.0 <= screen.bottom() {
             sel_ui.bottom() + 8.0
@@ -1602,8 +1726,8 @@ impl OverlayState {
             .fixed_pos(pos2(bar_x, bar_y))
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(28, 26, 36, 244))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(68, 60, 86)))
+                    .fill(Color32::from_rgba_unmultiplied(25, 30, 38, 244))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(61, 71, 84)))
                     .corner_radius(10)
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
@@ -1628,8 +1752,16 @@ impl OverlayState {
 
     fn handle_canvas_pointer(&mut self, ctx: &egui::Context, screen: Rect) {
         let (pointer_pos, primary_pressed, primary_down, primary_released, double_clicked, shift, space) = ctx.input(|i| {
+            // The pointer may have already moved toward the toolbar by the time
+            // this frame renders. End the drag at the actual button-up event.
+            let release = i.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: false, ..
+                } => Some(*pos),
+                _ => None,
+            });
             (
-                i.pointer.interact_pos(),
+                release.or_else(|| i.pointer.interact_pos()),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 i.pointer.primary_released(),
@@ -1668,9 +1800,20 @@ impl OverlayState {
             self.popover = ActivePopover::None;
             self.error_banner = None;
 
+            let origin = ctx.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: true, ..
+                } => Some(*pos),
+                _ => None,
+            })).unwrap_or(pos_ui);
+            let pos_phys = self.ui_to_phys(screen, origin);
             if self.selection.is_none() {
-                self.drag = Some(DragAction::NewSelection { anchor: pos_i32 });
-                self.selection = Some(SelectionRect::from_points(pos_i32, pos_i32));
+                let anchor = self.ui_to_phys_i32(screen, origin);
+                self.drag = (!primary_released).then_some(DragAction::NewSelection { anchor });
+                let sel = SelectionRect::from_points(anchor, pos_i32).clamped(self.desktop.bounds());
+                if !primary_released || sel.width >= 4 || sel.height >= 4 {
+                    self.selection = Some(sel);
+                }
                 return;
             }
 
@@ -1813,10 +1956,11 @@ impl OverlayState {
                     self.drag = Some(DragAction::DrawAnnotation {
                         draft: Annotation::Highlighter {
                             points: vec![pos_phys],
+                            style: self.highlight_style,
                             color: [
-                                self.color[0],
-                                self.color[1],
-                                self.color[2],
+                                self.highlight_color[0],
+                                self.highlight_color[1],
+                                self.highlight_color[2],
                                 self.highlighter_alpha,
                             ],
                             stroke: self.stroke,
@@ -1870,14 +2014,19 @@ impl OverlayState {
                         draft: Annotation::Blur {
                             min: pos_phys,
                             max: pos_phys,
-                            block_size: 12,
+                            block_size: if self.mask_style == MaskStyle::Mosaic { 14 } else { 6 },
+                            style: self.mask_style,
+                            seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default().subsec_nanos(),
                         },
                     });
                 }
             }
         }
 
-        if primary_down && let Some(action) = self.drag.as_mut() {
+        if (primary_down || primary_released)
+            && let Some(action) = self.drag.as_mut()
+        {
             let bounds = self.desktop.bounds();
             match action {
                 DragAction::NewSelection { anchor } => {
@@ -1984,6 +2133,10 @@ impl OverlayState {
                     }
                 }
                 DragAction::DrawAnnotation { draft } => match draft {
+                    Annotation::Highlighter { points, style, .. } if *style != HighlightStyle::Freehand => {
+                        points.truncate(1);
+                        points.push(pos_phys);
+                    }
                     Annotation::Pen { points, .. } | Annotation::Highlighter { points, .. } => {
                         if points.last().is_none_or(|p| dist(*p, pos_phys) >= 2.0) {
                             points.push(pos_phys);
@@ -2013,7 +2166,8 @@ impl OverlayState {
 
         if primary_released && let Some(action) = self.drag.take() {
             match action {
-                DragAction::NewSelection { .. } => {
+                DragAction::NewSelection { anchor } => {
+                    self.selection = Some(SelectionRect::from_points(anchor, pos_i32).clamped(self.desktop.bounds()));
                     if let Some(sel) = self.selection
                         && sel.width < 4
                         && sel.height < 4
@@ -2066,7 +2220,7 @@ impl OverlayState {
             Annotation::Blur {
                 min,
                 max,
-                block_size,
+                block_size, style, seed,
             } => {
                 let x0 = (min[0].min(max[0]).floor() as i32)
                     .clamp(self.desktop.origin_x, self.desktop.origin_x + self.desktop.width as i32);
@@ -2077,26 +2231,32 @@ impl OverlayState {
                 let y1 = (min[1].max(max[1]).ceil() as i32)
                     .clamp(self.desktop.origin_y, self.desktop.origin_y + self.desktop.height as i32);
                 let step = (*block_size as i32).max(4);
+                let mut tiles = egui::Mesh::default();
                 let mut by = y0;
                 while by < y1 {
-                    let bh = step.min(y1 - by);
+                    let bh = if *style == MaskStyle::Solid { y1 - by } else { step.min(y1 - by) };
                     let mut bx = x0;
                     while bx < x1 {
-                        let bw = step.min(x1 - bx);
+                        let bw = if *style == MaskStyle::Solid { x1 - bx } else { step.min(x1 - bx) };
                         let sx = ((bx + bw / 2) - self.desktop.origin_x)
                             .clamp(0, self.desktop.width.saturating_sub(1) as i32) as u32;
                         let sy = ((by + bh / 2) - self.desktop.origin_y)
                             .clamp(0, self.desktop.height.saturating_sub(1) as i32) as u32;
-                        let px = self.desktop.pixels.get_pixel(sx, sy);
+                        let px = if *style == MaskStyle::Mosaic {
+                            self.desktop.pixels.get_pixel(sx, sy).0
+                        } else {
+                            style.tile(*seed, ((bx-x0)/step) as u32, ((by-y0)/step) as u32)
+                        };
                         let r = Rect::from_min_max(
                             self.phys_to_ui(screen, [bx as f32, by as f32]),
                             self.phys_to_ui(screen, [(bx + bw) as f32, (by + bh) as f32]),
                         );
-                        painter.rect_filled(r, 0.0, Color32::from_rgb(px[0], px[1], px[2]));
-                        bx += step;
+                        tiles.add_colored_rect(r, Color32::from_rgb(px[0], px[1], px[2]));
+                        bx += bw;
                     }
-                    by += step;
+                    by += bh;
                 }
+                painter.add(tiles);
             }
             Annotation::Pen {
                 points,
@@ -2109,25 +2269,21 @@ impl OverlayState {
                 if ui_pts.len() == 1 {
                     painter.circle_filled(ui_pts[0], w * 0.5, c);
                 } else {
-                    for seg in ui_pts.windows(2) {
-                        painter.line_segment([seg[0], seg[1]], Stroke::new(w, c));
-                    }
+                    painter.add(egui::Shape::line(ui_pts, Stroke::new(w, c)));
                 }
             }
-            Annotation::Highlighter {
-                points,
-                color,
-                stroke,
-            } => {
+            Annotation::Highlighter { points, color, stroke, style } => {
+                if let Some((a, b)) = style.rect(points, *stroke) {
+                    painter.rect_filled(Rect::from_min_max(self.phys_to_ui(screen, a), self.phys_to_ui(screen, b)), 0.0, to_color32(*color));
+                    return;
+                }
                 let c = to_color32(*color);
                 let w = ((*stroke * 2.4).clamp(16.0, 56.0) * scale).max(6.0);
                 let ui_pts: Vec<Pos2> = points.iter().map(|p| self.phys_to_ui(screen, *p)).collect();
                 if ui_pts.len() == 1 {
                     painter.circle_filled(ui_pts[0], w * 0.5, c);
                 } else {
-                    for seg in ui_pts.windows(2) {
-                        painter.line_segment([seg[0], seg[1]], Stroke::new(w, c));
-                    }
+                    painter.add(egui::Shape::line(ui_pts, Stroke::new(w, c)));
                 }
             }
             Annotation::Line {
@@ -2298,14 +2454,14 @@ impl OverlayState {
             painter.rect_stroke(
                 ui_box,
                 4.0,
-                Stroke::new(1.2, Color32::from_rgb(240, 138, 116)),
+                Stroke::new(1.2, Color32::from_rgb(97, 226, 198)),
                 StrokeKind::Outside,
             );
             match item {
                 Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
                     for ep in [*start, *end] {
                         let p = self.phys_to_ui(screen, ep);
-                        painter.circle_filled(p, 5.0, Color32::from_rgb(240, 138, 116));
+                        painter.circle_filled(p, 5.0, Color32::from_rgb(97, 226, 198));
                         painter.circle_stroke(p, 5.0, Stroke::new(1.0, Color32::WHITE));
                     }
                 }
@@ -2314,19 +2470,19 @@ impl OverlayState {
                     painter.rect_filled(
                         Rect::from_center_size(corner, vec2(9.0, 9.0)),
                         2.0,
-                        Color32::from_rgb(240, 138, 116),
+                        Color32::from_rgb(97, 226, 198),
                     );
                     let width_x = self.phys_to_ui(screen, [pos[0] + max_width, 0.0]).x.max(ui_box.right());
                     let width_handle = pos2(width_x, ui_box.center().y);
                     painter.rect_filled(
                         Rect::from_center_size(width_handle, vec2(7.0, 12.0)),
                         2.0,
-                        Color32::from_rgb(245, 241, 236),
+                        Color32::from_rgb(242, 245, 249),
                     );
                     painter.rect_stroke(
                         Rect::from_center_size(width_handle, vec2(7.0, 12.0)),
                         2.0,
-                        Stroke::new(1.0, Color32::from_rgb(240, 138, 116)),
+                        Stroke::new(1.0, Color32::from_rgb(97, 226, 198)),
                         StrokeKind::Outside,
                     );
                 }
@@ -2335,7 +2491,7 @@ impl OverlayState {
         }
     }
 
-    pub fn setup_review_fixture(&mut self) {
+    pub fn setup_review_fixture(&mut self, view: &str) {
         let sel = SelectionRect {
             x: 190,
             y: 120,
@@ -2347,9 +2503,10 @@ impl OverlayState {
         self.doc.push(Annotation::Blur {
             min: [230.0, 480.0],
             max: [510.0, 532.0],
-            block_size: 12,
+            block_size: 6, style: MaskStyle::Noise, seed: 37,
         });
         self.doc.push(Annotation::Highlighter {
+            style: HighlightStyle::Line,
             points: vec![[235.0, 232.0], [560.0, 232.0]],
             color: [255, 214, 10, 96],
             stroke: 8.0,
@@ -2364,7 +2521,7 @@ impl OverlayState {
         self.doc.push(Annotation::Arrow {
             start: [502.0, 338.0],
             end: [596.0, 326.0],
-            color: [240, 138, 116, 255],
+            color: [97, 226, 198, 255],
             stroke: 4.5,
         });
         self.doc.push(Annotation::Step {
@@ -2376,29 +2533,101 @@ impl OverlayState {
         self.doc.push(Annotation::Text {
             pos: [235.0, 320.0],
             max_width: 260.0,
-            content: "Čaj – Šuma · Check latency".to_string(),
+            content: "Review this area".to_string(),
             color: [255, 255, 255, 255],
             font_size: 22.0,
-            bg_color: Some([16, 15, 22, 210]),
+            bg_color: Some(TEXT_BG),
         });
         self.doc.selected = None;
+        match view {
+            "text" => self.tool = Tool::Text,
+            "palette" => self.open_palette(ActivePopover::Color, self.color),
+            "highlight" => self.tool = Tool::Highlighter,
+            "redact" => self.tool = Tool::Blur,
+            _ => {}
+        }
+    }
+}
+
+// Keep hue even when dragging through white or black. Interpolate in sRGB
+// so the color under the handle matches the exported annotation.
+struct PickerColor {
+    hue: f32,
+    saturation: f32,
+    value: f32,
+}
+
+impl PickerColor {
+    fn new([r, g, b, _]: [u8; 4]) -> Self {
+        let (hue, saturation, value) = egui::ecolor::hsv_from_rgb([r, g, b].map(|v| v as f32 / 255.0));
+        Self { hue, saturation, value }
+    }
+
+    fn rgb(h: f32, s: f32, v: f32) -> Color32 {
+        let [r, g, b] = egui::ecolor::rgb_from_hsv((h, s, v)).map(|c| (c * 255.0).round() as u8);
+        Color32::from_rgb(r, g, b)
+    }
+
+    fn color(&self) -> Color32 {
+        Self::rgb(self.hue, self.saturation, self.value)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width() - 10.0;
+        for hue_bar in [false, true] {
+            let (area, response) = ui.allocate_exact_size(
+                vec2(width + 10.0, if hue_bar { 28.0 } else { 162.0 }), Sense::click_and_drag(),
+            );
+            let r = area.shrink(5.0);
+            if let Some(p) = response.interact_pointer_pos() {
+                let x = ((p.x - r.left()) / r.width()).clamp(0.0, 1.0);
+                if hue_bar {
+                    self.hue = x;
+                } else {
+                    self.saturation = x;
+                    self.value = ((r.bottom() - p.y) / r.height()).clamp(0.0, 1.0);
+                }
+            }
+            let mut mesh = egui::Mesh::default();
+            let steps = if hue_bar { 6 } else { 16 };
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = r.left() + t * width;
+                let top = if hue_bar { Self::rgb(t, 1.0, 1.0) } else { Self::rgb(self.hue, t, 1.0) };
+                mesh.colored_vertex(pos2(x, r.top()), top);
+                mesh.colored_vertex(pos2(x, r.bottom()), if hue_bar { top } else { Color32::BLACK });
+                if i > 0 {
+                    let k = i * 2;
+                    mesh.add_triangle(k - 2, k - 1, k);
+                    mesh.add_triangle(k, k - 1, k + 1);
+                }
+            }
+            ui.painter().add(mesh);
+            let handle = if hue_bar {
+                pos2(r.left() + width * self.hue, r.center().y)
+            } else {
+                pos2(r.left() + width * self.saturation, r.bottom() - r.height() * self.value)
+            };
+            ui.painter().circle_stroke(handle, 6.0, Stroke::new(3.0, Color32::BLACK));
+            ui.painter().circle_stroke(handle, 6.0, Stroke::new(1.7, Color32::WHITE));
+        }
     }
 }
 
 fn mini_swatch(ui: &mut egui::Ui, rgba: [u8; 4], selected: bool, tooltip: &str) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 28.0), Sense::click());
     let c = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
-    ui.painter().circle_filled(r.center(), 6.0, c);
+    ui.painter().circle_filled(r.center(), 9.0, c);
     ui.painter().circle_stroke(
         r.center(),
-        6.5,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 241, 236, 90)),
+        9.5,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(242, 245, 249, 90)),
     );
     if selected {
         ui.painter().circle_stroke(
             r.center(),
-            8.0,
-            Stroke::new(1.6, Color32::from_rgb(240, 138, 116)),
+            11.0,
+            Stroke::new(1.6, Color32::from_rgb(97, 226, 198)),
         );
     }
     resp.on_hover_text(tooltip).clicked()
@@ -2437,20 +2666,20 @@ fn icon_button_state(
     tooltip: &str,
 ) -> bool {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), sense);
     let bg = if active {
-        Color32::from_rgb(240, 138, 116)
+        Color32::from_rgb(97, 226, 198)
     } else if enabled && resp.hovered() {
-        Color32::from_rgb(54, 48, 70)
+        Color32::from_rgb(47, 56, 69)
     } else {
         Color32::TRANSPARENT
     };
     let fg = if !enabled {
         Color32::from_rgb(94, 88, 108)
     } else if active {
-        Color32::from_rgb(25, 14, 17)
+        Color32::from_rgb(7, 37, 35)
     } else {
-        Color32::from_rgb(245, 241, 236)
+        Color32::from_rgb(242, 245, 249)
     };
     ui.painter().rect_filled(rect, 6.0, bg);
     icons::draw(ui.painter(), rect.shrink(4.0), icon, fg);
@@ -2471,13 +2700,13 @@ fn action_pill(
         .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
         .size()
         .x;
-    let size = vec2(text_w + 34.0, 28.0);
+    let size = vec2(text_w + 40.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if primary {
         if resp.hovered() {
-            Color32::from_rgb(247, 161, 142)
+            Color32::from_rgb(137, 240, 215)
         } else {
-            Color32::from_rgb(240, 138, 116)
+            Color32::from_rgb(97, 226, 198)
         }
     } else if record_accent {
         if resp.hovered() {
@@ -2486,20 +2715,20 @@ fn action_pill(
             Color32::from_rgb(186, 44, 60)
         }
     } else if resp.hovered() {
-        Color32::from_rgb(56, 50, 74)
+        Color32::from_rgb(53, 64, 78)
     } else {
-        Color32::from_rgb(40, 36, 52)
+        Color32::from_rgb(38, 46, 57)
     };
     let fg = if primary {
-        Color32::from_rgb(25, 14, 17)
+        Color32::from_rgb(7, 37, 35)
     } else {
-        Color32::from_rgb(245, 241, 236)
+        Color32::from_rgb(242, 245, 249)
     };
     ui.painter().rect_filled(rect, 7.0, bg);
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(15.0, 15.0));
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(18.0, 18.0));
     icons::draw(ui.painter(), icon_rect, icon, fg);
     ui.painter().text(
-        pos2(rect.left() + 26.0, rect.center().y),
+        pos2(rect.left() + 29.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,

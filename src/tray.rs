@@ -15,7 +15,6 @@ mod imp {
             mpsc,
         },
         thread,
-        time::Duration,
     };
     use windows_sys::Win32::{
         Foundation::{
@@ -26,17 +25,17 @@ mod imp {
         UI::{
             Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_SNAPSHOT},
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION,
+                DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION,
                 IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR,
-                MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+                MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, KillTimer,
                 RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
                 TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-                WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+                WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
             },
         },
     };
@@ -57,7 +56,9 @@ mod imp {
     const CMD_HUB: usize = 1004;
     const CMD_EXIT: usize = 1005;
 
+    const RETRY_TIMER: usize = 1;
     static HOTKEY_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static FULL_HOTKEY_ACTIVE: AtomicBool = AtomicBool::new(false);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -137,11 +138,10 @@ mod imp {
                 desktop,
                 preselect_primary,
                 record_area,
-            }))
-            .is_ok()
+            })).is_ok()
         });
         if sent {
-            let _ = platform::wake_hidden_overlay_window("Shutterpane Capture", off_x, vy, vw, vh);
+            platform::wake_hidden_overlay_window("Shutterpane Capture", off_x, vy, vw, vh);
             request_repaint();
         }
     }
@@ -194,12 +194,33 @@ mod imp {
         nid
     }
 
-    unsafe fn add_tray_icon(hwnd: HWND) {
+    // Explorer and other programs can still be starting at sign-in. Retry only
+    // missing registrations and refresh the tooltip when the hotkey becomes free.
+    unsafe fn register_tray(hwnd: HWND) {
         unsafe {
+            for (active, id, modifiers) in [
+                (&HOTKEY_ACTIVE, ID_HOTKEY_CAPTURE, MOD_NOREPEAT),
+                (&FULL_HOTKEY_ACTIVE, ID_HOTKEY_FULL, MOD_NOREPEAT | MOD_SHIFT),
+            ] {
+                if !active.load(Ordering::Relaxed) {
+                    active.store(
+                        RegisterHotKey(hwnd, id, modifiers, VK_SNAPSHOT as u32) != 0,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
             let hinst = GetModuleHandleW(ptr::null());
             let hicon = load_tray_icon(hinst);
             let nid = build_notify_icon_data(hwnd, hicon, true);
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            let icon_ready = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+                || Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            if icon_ready && HOTKEY_ACTIVE.load(Ordering::Relaxed)
+                && FULL_HOTKEY_ACTIVE.load(Ordering::Relaxed)
+            {
+                KillTimer(hwnd, RETRY_TIMER);
+            } else {
+                SetTimer(hwnd, RETRY_TIMER, 3000, None);
+            }
         }
     }
 
@@ -256,10 +277,14 @@ mod imp {
         unsafe {
             let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
             if taskbar_msg != 0 && msg == taskbar_msg {
-                add_tray_icon(hwnd);
+                register_tray(hwnd);
                 return 0;
             }
             match msg {
+                WM_TIMER if wparam == RETRY_TIMER => {
+                    register_tray(hwnd);
+                    0
+                }
                 WM_HOTKEY => {
                     match wparam as i32 {
                         ID_HOTKEY_CAPTURE => launch_capture(false, false),
@@ -350,25 +375,7 @@ mod imp {
             anyhow::ensure!(!hwnd.is_null(), "Failed to create Shutterpane tray window.");
             TRAY_HWND.store(hwnd as isize, Ordering::Release);
 
-            let mut registered =
-                unsafe { RegisterHotKey(hwnd, ID_HOTKEY_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT as u32) }
-                    != 0;
-            if !registered {
-                thread::sleep(Duration::from_millis(500));
-                registered = unsafe {
-                    RegisterHotKey(hwnd, ID_HOTKEY_CAPTURE, MOD_NOREPEAT, VK_SNAPSHOT as u32)
-                } != 0;
-            }
-            unsafe {
-                RegisterHotKey(
-                    hwnd,
-                    ID_HOTKEY_FULL,
-                    MOD_NOREPEAT | MOD_SHIFT,
-                    VK_SNAPSHOT as u32,
-                );
-            }
-            HOTKEY_ACTIVE.store(registered, Ordering::Relaxed);
-            unsafe { add_tray_icon(hwnd) };
+            unsafe { register_tray(hwnd) };
             Ok(hwnd)
         })();
 
@@ -393,6 +400,10 @@ mod imp {
                 DispatchMessageW(&msg);
             }
         }
+    }
+
+    pub fn is_running() -> bool {
+        unsafe { !FindWindowW(wide(CLASS_NAME).as_ptr(), wide(WINDOW_TITLE).as_ptr()).is_null() }
     }
 
     pub fn run_tray() -> Result<()> {
@@ -446,3 +457,5 @@ mod imp {
 }
 
 pub use imp::run_tray;
+#[cfg(windows)]
+pub(crate) use imp::is_running;

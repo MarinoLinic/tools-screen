@@ -1,3 +1,4 @@
+use crate::annotations::{HighlightStyle, MaskStyle};
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -10,15 +11,12 @@ pub const DEFAULT_COLOR: [u8; 4] = [255, 59, 48, 255];
 pub const DEFAULT_STROKE: f32 = 4.0;
 pub const DEFAULT_FONT_SIZE: f32 = 24.0;
 
-pub const COLOR_PALETTE: &[([u8; 4], &str)] = &[
-    ([255, 59, 48, 255], "Red"),
-    ([240, 138, 116, 255], "Coral"),
-    ([255, 214, 10, 255], "Amber"),
-    ([48, 209, 88, 255], "Emerald"),
-    ([79, 209, 197, 255], "Teal"),
-    ([10, 132, 255, 255], "Cobalt"),
-    ([20, 24, 31, 255], "Charcoal"),
-    ([255, 255, 255, 255], "White"),
+pub const TEXT_INK: [u8; 4] = [250, 252, 255, 255];
+pub const TEXT_BG: [u8; 4] = [18, 25, 38, 238];
+pub const HIGHLIGHT: [u8; 4] = [255, 222, 58, 255];
+pub const PALETTE: [[u8; 4]; 8] = [
+    DEFAULT_COLOR, [255, 133, 50, 255], HIGHLIGHT, [37, 207, 123, 255],
+    [33, 155, 255, 255], [167, 107, 255, 255], [20, 26, 38, 255], TEXT_INK,
 ];
 
 pub const AUDIO_MODES: &[(&str, &str)] = &[
@@ -35,6 +33,12 @@ pub const DELAY_CHOICES: &[u32] = &[0, 3, 5];
 #[serde(default)]
 pub struct AppSettings {
     pub screenshots_dir: PathBuf,
+    pub screenshot_folder_chosen: bool,
+    pub palette: [[u8; 4]; 8],
+    pub text_ink: [u8; 4],
+    pub highlight_color: [u8; 4],
+    pub highlight_style: HighlightStyle,
+    pub mask_style: MaskStyle,
     pub recordings_dir: PathBuf,
     pub fps: u32,
     pub audio: String,
@@ -53,6 +57,12 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             screenshots_dir: default_screenshots_dir(),
+            screenshot_folder_chosen: false,
+            palette: PALETTE,
+            text_ink: TEXT_INK,
+            highlight_color: HIGHLIGHT,
+            highlight_style: HighlightStyle::Line,
+            mask_style: MaskStyle::Noise,
             recordings_dir: default_recordings_dir(),
             fps: 30,
             audio: "none".to_string(),
@@ -61,7 +71,7 @@ impl Default for AppSettings {
             default_stroke: DEFAULT_STROKE,
             default_font_size: DEFAULT_FONT_SIZE,
             text_bg_enabled: true,
-            text_bg_color: [16, 15, 22, 210],
+            text_bg_color: TEXT_BG,
             shape_fill_enabled: false,
             shape_fill_color: [255, 59, 48, 72],
             highlighter_alpha: 96,
@@ -76,6 +86,11 @@ impl AppSettings {
             return Self::default();
         };
         let mut loaded: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // Older versions shared drawing ink with text and often saved an invisible backdrop.
+        if !raw.contains("\"text_ink\"") && loaded.text_bg_color == [16, 15, 22, 210] {
+            loaded.text_bg_enabled = true;
+            loaded.text_bg_color = TEXT_BG;
+        }
         if !FPS_CHOICES.contains(&loaded.fps) {
             loaded.fps = 30;
         }
@@ -97,11 +112,8 @@ impl AppSettings {
                 .with_context(|| format!("create settings directory {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
-        let temp = path.with_extension("json.tmp");
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&temp, body)?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
         fs::rename(&temp, &path)
             .with_context(|| format!("save settings to {}", path.display()))?;
         Ok(())

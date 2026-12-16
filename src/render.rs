@@ -1,3 +1,4 @@
+use crate::annotations::MaskStyle;
 use crate::annotations::{Annotation, SelectionRect, wrap_text_lines};
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder};
@@ -112,36 +113,48 @@ pub fn composite_selection(
     let ox = (desktop_origin.0 + crop_x as i32) as f32;
     let oy = (desktop_origin.1 + crop_y as i32) as f32;
 
-    // Apply pixel-level mosaic blur first so later marks can annotate over blurred areas cleanly.
-    for item in annotations {
-        if let Annotation::Blur {
-            min,
-            max,
-            block_size,
-        } = item
-        {
-            apply_mosaic_blur(
-                &mut cropped,
-                [min[0] - ox, min[1] - oy],
-                [max[0] - ox, max[1] - oy],
-                *block_size,
+    let mask = |image: &mut RgbaImage, item: &Annotation| {
+        if let Annotation::Blur { min, max, block_size, style, seed } = item {
+            apply_mask(
+                image, [min[0] - ox, min[1] - oy], [max[0] - ox, max[1] - oy],
+                *block_size, *style, *seed,
             );
+        }
+    };
+    // Mosaics sample only the screenshot. Remove protected pixels before any
+    // averaging can spread their values outside a redaction.
+    if annotations.iter().any(|a| matches!(a, Annotation::Blur { style: MaskStyle::Mosaic, .. })) {
+        for mosaic in [false, true] {
+            for item in annotations {
+                if let Annotation::Blur { style, .. } = item
+                    && (*style == MaskStyle::Mosaic) == mosaic
+                {
+                    mask(&mut cropped, item);
+                }
+            }
         }
     }
 
-    let mut raw = cropped.into_raw();
-    {
-        let mut pixmap = tiny_skia::PixmapMut::from_bytes(&mut raw, w, h)
-            .context("Failed to initialize annotation pixmap.")?;
-        for item in annotations {
-            render_annotation(&mut pixmap, item, ox, oy, fonts);
+    // Respect annotation order so redacting a label also covers it on export.
+    for item in annotations {
+        match item {
+            Annotation::Blur { style: MaskStyle::Mosaic, .. } => {}
+            Annotation::Blur { .. } => mask(&mut cropped, item),
+            _ => {
+                let mut pixmap = tiny_skia::PixmapMut::from_bytes(cropped.as_mut(), w, h)
+                    .context("Failed to initialize annotation pixmap.")?;
+                render_annotation(&mut pixmap, item, ox, oy, fonts);
+            }
         }
     }
+    let mut raw = cropped.into_raw();
     unpremultiply_in_place(&mut raw);
     RgbaImage::from_raw(w, h, raw).context("Failed to reconstruct cropped RGBA image.")
 }
 
-fn apply_mosaic_blur(img: &mut RgbaImage, min: [f32; 2], max: [f32; 2], block_size: u32) {
+fn apply_mask(
+    img: &mut RgbaImage, min: [f32; 2], max: [f32; 2], block_size: u32, style: MaskStyle, seed: u32,
+) {
     let x0 = (min[0].min(max[0]).floor() as i32).clamp(0, img.width() as i32) as u32;
     let y0 = (min[1].min(max[1]).floor() as i32).clamp(0, img.height() as i32) as u32;
     let x1 = (min[0].max(max[0]).ceil() as i32).clamp(0, img.width() as i32) as u32;
@@ -150,6 +163,18 @@ fn apply_mosaic_blur(img: &mut RgbaImage, min: [f32; 2], max: [f32; 2], block_si
         return;
     }
     let step = block_size.max(4);
+    if style != MaskStyle::Mosaic {
+        let left = min[0].min(max[0]).floor() as i32;
+        let top = min[1].min(max[1]).floor() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let col = (x as i32 - left) as u32 / step;
+                let row = (y as i32 - top) as u32 / step;
+                img.put_pixel(x, y, image::Rgba(style.tile(seed, col, row)));
+            }
+        }
+        return;
+    }
     let mut by = y0;
     while by < y1 {
         let bh = step.min(y1 - by);
@@ -199,11 +224,13 @@ fn render_annotation(
         } => {
             stroke_polyline(pixmap, points, ox, oy, *color, *stroke, false);
         }
-        Annotation::Highlighter {
-            points,
-            color,
-            stroke,
-        } => {
+        Annotation::Highlighter { points, color, stroke, style } => {
+            if let Some((a, b)) = style.rect(points, *stroke) {
+                if let Some(rect) = tiny_skia::Rect::from_ltrb(a[0]-ox, a[1]-oy, b[0]-ox, b[1]-oy) {
+                    fill_path(pixmap, &tiny_skia::PathBuilder::from_rect(rect), *color);
+                }
+                return;
+            }
             let width = (*stroke * 2.4).clamp(16.0, 56.0);
             stroke_polyline(pixmap, points, ox, oy, *color, width, true);
         }
@@ -639,6 +666,33 @@ mod tests {
     use crate::platform::CapturedDesktop;
 
     #[test]
+    fn protected_pixels_cannot_affect_export_even_under_an_overlapping_mosaic() {
+        let fonts = FontCache::load();
+        let crop = SelectionRect { x: 2, y: 1, width: 18, height: 15 };
+        let blank = RgbaImage::from_pixel(20, 16, image::Rgba([255; 4]));
+        let mut secret = blank.clone();
+        for y in 4..12 {
+            for x in 3..16 {
+                secret.put_pixel(x, y, image::Rgba([1, 2, 3, 255]));
+            }
+        }
+        for style in [MaskStyle::Noise, MaskStyle::Solid] {
+            let marks = [
+                Annotation::Blur { min: [8.0, 3.0], max: [20.0, 16.0], block_size: 10,
+                    style: MaskStyle::Mosaic, seed: 0 },
+                Annotation::Blur { min: [16.0, 12.0], max: [3.0, 4.0], block_size: 5, style, seed: 17 },
+            ];
+            let export = |image| composite_selection(image, (0, 0), crop, &marks, &fonts).unwrap();
+            assert_eq!(export(&blank), export(&secret));
+            let ink = Annotation::Line {
+                start: [6.0, 7.0], end: [12.0, 7.0], stroke: 2.0, color: [255, 0, 0, 255],
+            };
+            let covered = [marks[0].clone(), ink, marks[1].clone()];
+            assert_eq!(export(&blank), composite_selection(&blank, (0, 0), crop, &covered, &fonts).unwrap());
+        }
+    }
+
+    #[test]
     fn crop_preserves_exact_1to1_pixels_and_all_mark_types() {
         let desktop = CapturedDesktop::synthetic(320, 220);
         let fonts = FontCache::load();
@@ -650,11 +704,13 @@ mod tests {
         };
         let mut annotations = vec![
             Annotation::Blur {
+                style: MaskStyle::Mosaic, seed: 1,
                 min: [60.0, 50.0],
                 max: [100.0, 90.0],
                 block_size: 10,
             },
             Annotation::Highlighter {
+                style: crate::annotations::HighlightStyle::Line,
                 points: vec![[50.0, 120.0], [180.0, 120.0]],
                 color: [255, 214, 10, 96],
                 stroke: 6.0,
@@ -732,6 +788,7 @@ mod tests {
         // Ensure highlighter preserves underlying blue/dark background rather than erasing to pure solid opaque.
         annotations.clear();
         annotations.push(Annotation::Highlighter {
+                style: crate::annotations::HighlightStyle::Line,
             points: vec![[50.0, 100.0], [190.0, 100.0]],
             color: [255, 214, 10, 96],
             stroke: 8.0,

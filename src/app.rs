@@ -38,15 +38,15 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const BG: Color32 = Color32::from_rgb(19, 18, 23);
-const CARD: Color32 = Color32::from_rgb(28, 26, 34);
-const CTRL: Color32 = Color32::from_rgb(38, 35, 48);
-const CTRL_HOVER: Color32 = Color32::from_rgb(52, 47, 66);
-const BORDER: Color32 = Color32::from_rgb(53, 48, 66);
-const INK: Color32 = Color32::from_rgb(245, 241, 236);
-const MUTED: Color32 = Color32::from_rgb(167, 159, 169);
-const CORAL: Color32 = Color32::from_rgb(240, 138, 116);
-const CORAL_DARK: Color32 = Color32::from_rgb(25, 14, 17);
+const BG: Color32 = Color32::from_rgb(18, 21, 26);
+const CARD: Color32 = Color32::from_rgb(26, 30, 37);
+const CTRL: Color32 = Color32::from_rgb(37, 43, 52);
+const CTRL_HOVER: Color32 = Color32::from_rgb(48, 57, 68);
+const BORDER: Color32 = Color32::from_rgb(56, 64, 75);
+const INK: Color32 = Color32::from_rgb(242, 245, 249);
+const MUTED: Color32 = Color32::from_rgb(169, 180, 193);
+const ACCENT: Color32 = Color32::from_rgb(97, 226, 198);
+const ACCENT_INK: Color32 = Color32::from_rgb(7, 37, 35);
 const CRIMSON: Color32 = Color32::from_rgb(199, 50, 67);
 const SAGE: Color32 = Color32::from_rgb(56, 184, 134);
 const AMBER: Color32 = Color32::from_rgb(240, 185, 66);
@@ -263,7 +263,13 @@ pub fn run(mode: LaunchMode) -> Result<()> {
         LaunchMode::Tray => unreachable!(),
         LaunchMode::Hub {
             initial_record_region,
-        } => run_hub(settings, fonts, initial_record_region),
+        } => {
+            #[cfg(windows)]
+            if initial_record_region.is_none() {
+                ensure_installed_tray()?;
+            }
+            run_hub(settings, fonts, initial_record_region)
+        }
         LaunchMode::CaptureQuick {
             preselect_primary,
             record_area,
@@ -275,12 +281,28 @@ pub fn run(mode: LaunchMode) -> Result<()> {
         } => run_pin_window(settings, fonts, image_path, delete_after_load),
         LaunchMode::Hud { pos } => run_hud_window(fonts, pos),
         LaunchMode::RenderReview { scenario, output } => {
-            let mut review_settings = settings;
+            let mut review_settings = AppSettings::default();
             review_settings.screenshots_dir = PathBuf::from(r"Captures\Screenshots");
             review_settings.recordings_dir = PathBuf::from(r"Captures\Recordings");
             run_render_review(scenario, output, review_settings, fonts)
         }
     }
+}
+
+#[cfg(windows)]
+fn ensure_installed_tray() -> Result<()> {
+    // The Startup shortcut is the installer's opt-in. Keep standalone builds,
+    // recorder subprocesses and installations without startup hotkey-free.
+    let Some(appdata) = std::env::var_os("APPDATA") else { return Ok(()) };
+    let shortcut = PathBuf::from(appdata)
+        .join(r"Microsoft\Windows\Start Menu\Programs\Startup\Shutterpane.lnk");
+    if std::env::current_exe()?.with_file_name("repo_path.txt").is_file()
+        && shortcut.is_file()
+        && !crate::tray::is_running()
+    {
+        spawn_self_detached(&["--tray".into()]).context("Start Shutterpane in the tray")?;
+    }
+    Ok(())
 }
 
 fn run_hub(
@@ -290,7 +312,7 @@ fn run_hub(
 ) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([650.0, 620.0])
+            .with_inner_size([670.0, 648.0])
             .with_min_inner_size([560.0, 500.0])
             .with_title("Shutterpane")
             .with_app_id("shutterpane")
@@ -329,14 +351,14 @@ impl eframe::App for CaptureOverlayApp {
         let ctx = ui.ctx().clone();
         if self.pin_attempts < 4 {
             let (vx, vy, vw, vh) = self.overlay.desktop.bounds();
-            let _ = platform::pin_fullscreen_overlay_window("Shutterpane Capture", vx, vy, vw, vh);
+            let _ = platform::pin_fullscreen_overlay_window("Shutterpane Area", vx, vy, vw, vh);
             self.pin_attempts = self.pin_attempts.saturating_add(1);
             ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.finished = true;
             *self.outcome_slot.lock().expect("outcome lock") = Some(OverlayOutcome::Cancel);
-            platform::hide_window_by_title("Shutterpane Capture");
+            platform::hide_window_by_title("Shutterpane Area");
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -351,7 +373,7 @@ impl eframe::App for CaptureOverlayApp {
             let _ = self.settings.save();
             *self.outcome_slot.lock().expect("outcome lock") = Some(outcome);
             self.finished = true;
-            platform::hide_window_by_title("Shutterpane Capture");
+            platform::hide_window_by_title("Shutterpane Area");
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
@@ -379,6 +401,27 @@ fn apply_preselect_primary(ov: &mut OverlayState) {
     );
 }
 
+fn save_screenshot(image: &RgbaImage, settings: &AppSettings) -> Result<Option<PathBuf>> {
+    let mut folder = settings.screenshots_dir.clone();
+    if !settings.screenshot_folder_chosen || !folder.is_dir() {
+        let mut picker = rfd::FileDialog::new().set_title("Choose where to save screenshots");
+        if folder.is_dir() {
+            picker = picker.set_directory(&folder);
+        }
+        let Some(chosen) = picker.pick_folder() else { return Ok(None) };
+        folder = chosen;
+    }
+    let path = unique_screenshot_path(&folder, "png")?;
+    save_image(image, &path)?;
+    if !settings.screenshot_folder_chosen || settings.screenshots_dir != folder {
+        let mut current = AppSettings::load();
+        current.screenshots_dir = folder;
+        current.screenshot_folder_chosen = true;
+        current.save().context("Screenshot saved, but could not remember the folder")?;
+    }
+    Ok(Some(path))
+}
+
 fn resolve_capture_outcome(
     outcome: OverlayOutcome,
     settings: &AppSettings,
@@ -402,9 +445,8 @@ fn resolve_capture_outcome(
             })
         }
         OverlayOutcome::QuickSave(image) => {
-            let path = unique_screenshot_path(&settings.screenshots_dir, "png")
-                .and_then(|path| save_image(&image, &path).map(|()| path))
-                .map_err(|err| ("Save failed", err))?;
+            let Some(path) = save_screenshot(&image, settings).map_err(|err| ("Save failed", err))?
+            else { return Ok(CaptureOutcomeFile::Cancelled) };
             Ok(CaptureOutcomeFile::Saved {
                 path,
                 width: image.width(),
@@ -473,14 +515,14 @@ fn run_capture_overlay(
             .with_resizable(false)
             .with_position([vx as f32 / scale, vy as f32 / scale])
             .with_inner_size([vw as f32 / scale, vh as f32 / scale])
-            .with_title("Shutterpane Capture")
+            .with_title("Shutterpane Area")
             .with_app_id("shutterpane")
             .with_icon(app_icon()),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Shutterpane Capture",
+        "Shutterpane Area",
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx, &fonts_for_app);
@@ -608,8 +650,11 @@ fn dispatch_tray_outcome(outcome: OverlayOutcome, settings: AppSettings) -> Resu
             copy_image_to_clipboard(&image)?;
         }
         OverlayOutcome::QuickSave(image) => {
-            let path = unique_screenshot_path(&settings.screenshots_dir, "png")?;
-            save_image(&image, &path)?;
+            thread::spawn(move || {
+                if let Err(error) = save_screenshot(&image, &settings) {
+                    show_capture_error(error);
+                }
+            });
         }
         OverlayOutcome::SaveDialog(image) => {
             let initial_dir = settings.screenshots_dir;
@@ -734,9 +779,10 @@ impl eframe::App for TrayOverlayApp {
 
         if self.painted_frames >= 1 && self.pin_attempts < 4 {
             let (vx, vy, vw, vh) = ov.desktop.bounds();
-            let _ = platform::pin_fullscreen_overlay_window("Shutterpane Capture", vx, vy, vw, vh);
-            self.pin_attempts = self.pin_attempts.saturating_add(1);
-            if self.pin_attempts < 4 {
+            if platform::pin_fullscreen_overlay_window("Shutterpane Capture", vx, vy, vw, vh) {
+                self.pin_attempts = 4;
+            } else {
+                self.pin_attempts += 1;
                 ctx.request_repaint();
             }
         }
@@ -884,7 +930,7 @@ impl eframe::App for PinApp {
         let mut save_now = false;
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.5, CORAL)))
+            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.5, ACCENT)))
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 ui.painter().image(
@@ -1130,9 +1176,9 @@ fn run_render_review(
     fonts: FontCache,
 ) -> Result<()> {
     let (w, h, decorations) = match scenario.as_str() {
-        "overlay" => (1240.0, 740.0, false),
+        "overlay" | "text" | "palette" | "highlight" | "redact" => (1240.0, 740.0, false),
         "hud" => (340.0, 48.0, false),
-        _ => (650.0, 620.0, true),
+        _ => (670.0, 648.0, true),
     };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -1156,10 +1202,10 @@ fn run_render_review(
                 frames: 0,
             });
             match scenario.as_str() {
-                "overlay" => {
+                "overlay" | "text" | "palette" | "highlight" | "redact" => {
                     let desktop = build_synthetic_review_desktop(1240, 740);
                     let mut st = OverlayState::new(desktop, OverlayMode::Capture, &app.settings);
-                    st.setup_review_fixture();
+                    st.setup_review_fixture(&scenario);
                     app.review_overlay = Some(st);
                 }
                 "recording" => {
@@ -1217,8 +1263,8 @@ fn configure_theme(ctx: &egui::Context, fonts: &FontCache) {
     fonts.apply_to_egui(ctx);
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = vec2(8.0, 8.0);
-    style.spacing.button_padding = vec2(12.0, 6.0);
-    style.spacing.interact_size.y = 30.0;
+    style.spacing.button_padding = vec2(10.0, 7.0);
+    style.spacing.interact_size.y = 34.0;
     style.interaction.selectable_labels = false;
 
     let mut v = egui::Visuals::dark();
@@ -1236,12 +1282,12 @@ fn configure_theme(ctx: &egui::Context, fonts: &FontCache) {
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
     v.widgets.hovered.bg_fill = CTRL_HOVER;
     v.widgets.hovered.weak_bg_fill = CTRL_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, CORAL);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, INK);
-    v.widgets.active.bg_fill = Color32::from_rgb(66, 58, 84);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, CORAL);
-    v.selection.bg_fill = Color32::from_rgb(132, 62, 82);
-    v.selection.stroke = Stroke::new(1.0, CORAL);
+    v.widgets.active.bg_fill = Color32::from_rgb(43, 68, 76);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.selection.bg_fill = Color32::from_rgb(31, 82, 77);
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
     style.visuals = v;
     ctx.set_global_style(style);
 }
@@ -1344,6 +1390,7 @@ struct ShutterpaneApp {
     bg_busy: bool,
     pending_close: bool,
     review_mode: Option<ReviewCapture>,
+    logo: Option<TextureHandle>,
 }
 
 impl ShutterpaneApp {
@@ -1383,6 +1430,7 @@ impl ShutterpaneApp {
             bg_busy: false,
             pending_close: false,
             review_mode: None,
+            logo: None,
         }
     }
 
@@ -1420,9 +1468,11 @@ impl ShutterpaneApp {
             while platform::is_window_visible_by_title("Shutterpane")
                 && Instant::now() < hide_deadline
             {
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(2));
             }
-            thread::sleep(Duration::from_millis(180 + delay * 1000));
+            if delay > 0 {
+                thread::sleep(Duration::from_secs(delay));
+            }
 
             let msg = run_capture_child(seq, preselect_primary, record_area);
             let _ = tx.send(msg);
@@ -1526,6 +1576,7 @@ impl ShutterpaneApp {
                 BackgroundResult::SaveCancelled => {}
                 BackgroundResult::FolderScreenshots(dir) => {
                     self.settings.screenshots_dir = dir;
+                    self.settings.screenshot_folder_chosen = true;
                     let _ = self.settings.save();
                 }
                 BackgroundResult::FolderRecordings(dir) => {
@@ -1905,9 +1956,14 @@ impl ShutterpaneApp {
             .show(ui, |ui| scroll.show(ui, |ui| {
                 // Header strip: brand icon + title + Capture Delay.
                 ui.horizontal(|ui| {
-                    let icon_rect = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover()).0;
-                    ui.painter().rect_filled(icon_rect, 7.0, Color32::from_rgb(132, 62, 82));
-                    icons::draw(ui.painter(), icon_rect.shrink(3.0), Icon::Viewfinder, INK);
+                    let logo = self.logo.get_or_insert_with(|| {
+                        let icon = app_icon();
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [icon.width as usize, icon.height as usize], &icon.rgba,
+                        );
+                        ctx.load_texture("shutterpane-logo", image, TextureOptions::LINEAR)
+                    });
+                    ui.image((logo.id(), vec2(36.0, 36.0)));
                     ui.add_space(4.0);
                     ui.label(RichText::new("Shutterpane").size(20.0).strong().color(INK));
 
@@ -1932,7 +1988,7 @@ impl ShutterpaneApp {
                     });
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
                 // Hero Capture Bar.
                 ui.horizontal(|ui| {
@@ -1945,7 +2001,7 @@ impl ShutterpaneApp {
                         vec2(primary_w, 54.0),
                         Icon::Crop,
                         "Capture Area",
-                        "Select, annotate, copy, save, pin, or record",
+                        "Print Screen",
                         true,
                     ) {
                         self.trigger_capture(&ctx, OverlayMode::Capture, false);
@@ -1955,14 +2011,14 @@ impl ShutterpaneApp {
                         vec2(secondary_w, 54.0),
                         Icon::Fullscreen,
                         "Full Screen",
-                        "Grab full display",
+                        "Shift + Print Screen",
                         false,
                     ) {
                         self.trigger_capture(&ctx, OverlayMode::Capture, true);
                     }
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
                 // Recording Surface Card.
                 Frame::new()
@@ -2097,7 +2153,7 @@ impl ShutterpaneApp {
                         ui.add_space(10.0);
                         // Status banner row.
                         let (dot_color, banner_bg) = match self.status.level {
-                            StatusLevel::Neutral => (SAGE, Color32::from_rgb(23, 22, 29)),
+                            StatusLevel::Neutral => (SAGE, Color32::from_rgb(19, 23, 29)),
                             StatusLevel::Recording => (CRIMSON, Color32::from_rgb(44, 21, 28)),
                             StatusLevel::Working => (AMBER, Color32::from_rgb(38, 32, 22)),
                             StatusLevel::Success => (SAGE, Color32::from_rgb(20, 34, 30)),
@@ -2153,7 +2209,7 @@ impl ShutterpaneApp {
                                     can_start,
                                     egui::Button::new(RichText::new(rec_label).color(INK).strong())
                                         .fill(CRIMSON)
-                                        .min_size(vec2(150.0, 32.0)),
+                                        .min_size(vec2(164.0, 36.0)),
                                 )
                                 .clicked()
                             {
@@ -2190,7 +2246,7 @@ impl ShutterpaneApp {
                             if is_recording && ui
                                 .add_enabled(
                                     self.recording.as_ref().is_some_and(|r| !r.stopping),
-                                    egui::Button::new("Stop").min_size(vec2(76.0, 32.0)),
+                                    egui::Button::new("Stop").min_size(vec2(76.0, 36.0)),
                                 )
                                 .clicked()
                             {
@@ -2204,7 +2260,7 @@ impl ShutterpaneApp {
                                             && !self.bg_busy
                                             && !self.capture_in_flight
                                             && self.repo_root.is_some(),
-                                        egui::Button::new("Recover…").min_size(vec2(92.0, 32.0)),
+                                        egui::Button::new("Recover…").min_size(vec2(92.0, 36.0)),
                                     )
                                     .on_hover_text("Recover an interrupted recording session")
                                     .clicked()
@@ -2265,7 +2321,7 @@ impl ShutterpaneApp {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("Ctrl+C copy · Ctrl+S save · Ctrl+R record area")
+                                    RichText::new("Ctrl+C copy   ·   Ctrl+S save   ·   Ctrl+R record")
                                         .size(11.5)
                                         .color(MUTED),
                                 );
@@ -2274,7 +2330,7 @@ impl ShutterpaneApp {
                         if self.recent.is_empty() {
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("No captures taken in this session yet.")
+                                RichText::new("No captures this session")
                                     .size(12.0)
                                     .color(MUTED),
                             );
@@ -2294,7 +2350,7 @@ impl ShutterpaneApp {
                                             RecentKind::Image => Icon::Crop,
                                             RecentKind::Video => Icon::Play,
                                         },
-                                        CORAL,
+                                        ACCENT,
                                     );
                                     let name = truncate_middle(&item.label, 32);
                                     ui.label(RichText::new(name).size(12.5).color(INK))
@@ -2304,15 +2360,15 @@ impl ShutterpaneApp {
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(p) = &item.path {
-                                            if ui.small_button("Folder").clicked() {
+                                            if ui.button("Folder").clicked() {
                                                 reveal_path = Some(p.clone());
                                             }
-                                            if ui.small_button("Open").clicked() {
+                                            if ui.button("Open").clicked() {
                                                 open_path = Some(p.clone());
                                             }
                                         }
                                         if let Some(img) = &item.image
-                                            && ui.small_button("Copy").clicked()
+                                            && ui.button("Copy").clicked()
                                         {
                                             copy_item = Some(img.clone());
                                         }
@@ -2357,6 +2413,11 @@ impl eframe::App for ShutterpaneApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        // Tray captures can update the palette and save directory while the hub is open.
+        if self.review_mode.is_none() && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.settings = AppSettings::load();
+        }
+
         // Intercept Hub window close while a live recording is running so FFmpeg/WASAPI always finalize safely.
         if self.review_mode.is_none()
             && ctx.input(|i| i.viewport().close_requested())
@@ -2369,7 +2430,7 @@ impl eframe::App for ShutterpaneApp {
 
         if let Some(scenario) = self.review_mode.as_ref().map(|r| r.scenario.clone()) {
             match scenario.as_str() {
-                "overlay" => {
+                "overlay" | "text" | "palette" | "highlight" | "redact" => {
                     egui::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ui, |ui| {
@@ -2442,10 +2503,10 @@ fn draw_recording_hud_pill(ui: &mut egui::Ui, hud: &HudState) -> bool {
     let mut stop_clicked = false;
     let rect = ui.max_rect();
     Frame::new()
-        .fill(Color32::from_rgb(24, 22, 31))
+        .fill(Color32::from_rgb(22, 27, 34))
         .stroke(Stroke::new(1.2, BORDER))
         .corner_radius(10)
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let drag = ui.interact(
@@ -2486,7 +2547,7 @@ fn draw_recording_hud_pill(ui: &mut egui::Ui, hud: &HudState) -> bool {
                             !hud.stopping,
                             egui::Button::new(RichText::new("Stop").color(INK).strong())
                                 .fill(CRIMSON)
-                                .min_size(vec2(64.0, 26.0)),
+                                .min_size(vec2(72.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -2524,12 +2585,12 @@ fn pill_toggle(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response
     let btn = egui::Button::new(
         RichText::new(label)
             .size(12.5)
-            .color(if selected { CORAL_DARK } else { INK }),
+            .color(if selected { ACCENT_INK } else { INK }),
     )
-    .fill(if selected { CORAL } else { CTRL })
+    .fill(if selected { ACCENT } else { CTRL })
     .stroke(Stroke::new(
         1.0,
-        if selected { CORAL } else { BORDER },
+        if selected { ACCENT } else { BORDER },
     ))
     .corner_radius(CornerRadius::same(6));
     ui.add(btn)
@@ -2546,9 +2607,9 @@ fn hero_button(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if primary {
         if resp.hovered() {
-            Color32::from_rgb(247, 161, 142)
+            Color32::from_rgb(137, 240, 215)
         } else {
-            CORAL
+            ACCENT
         }
     } else if resp.hovered() {
         CTRL_HOVER
@@ -2556,13 +2617,13 @@ fn hero_button(
         CARD
     };
     let border = if primary || resp.hovered() {
-        CORAL
+        ACCENT
     } else {
         BORDER
     };
-    let fg = if primary { CORAL_DARK } else { INK };
+    let fg = if primary { ACCENT_INK } else { INK };
     let sub_fg = if primary {
-        Color32::from_rgb(64, 34, 38)
+        Color32::from_rgb(18, 68, 61)
     } else {
         MUTED
     };
@@ -2596,23 +2657,23 @@ fn folder_row(ui: &mut egui::Ui, label: &str, path: &Path, browse_clicked: &mut 
         ui.allocate_ui_with_layout(vec2(86.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
             ui.label(RichText::new(label).size(12.5).color(MUTED));
         });
-        let display = truncate_middle(&path.display().to_string(), 44);
+        let display = truncate_middle(&path.display().to_string(), 46);
         Frame::new()
-            .fill(Color32::from_rgb(22, 20, 28))
+            .fill(Color32::from_rgb(19, 23, 29))
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(6)
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 154.0).max(100.0));
+                ui.set_width((ui.available_width() - 162.0).max(100.0));
                 ui.add(egui::Label::new(RichText::new(display).size(12.0).color(INK)).truncate())
                     .on_hover_text(path.display().to_string());
             });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("Open").clicked() {
+            if ui.button("Open").clicked() {
                 let _ = std::fs::create_dir_all(path);
                 let _ = platform::open_path(path);
             }
-            if ui.small_button("Browse…").clicked() {
+            if ui.button("Browse…").clicked() {
                 *browse_clicked = true;
             }
         });

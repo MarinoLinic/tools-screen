@@ -51,7 +51,7 @@ mod imp {
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
             CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC,
-            HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+            GdiFlush, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
         },
         System::Threading::GetCurrentProcessId,
         UI::{
@@ -205,6 +205,8 @@ mod imp {
             .checked_mul(vh as usize)
             .and_then(|px| px.checked_mul(4))
             .context("Desktop capture buffer overflow.")?;
+        // Finish the GDI write before accessing the pixels of the selected DIB.
+        unsafe { GdiFlush() };
         let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
         let mut rgba = vec![0u8; byte_len];
         for (src, dst) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {

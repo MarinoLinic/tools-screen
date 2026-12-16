@@ -13,9 +13,11 @@ Wait for the red dot, then use **Stop** on the floating bar. The hub returns aft
 
 ## What it does
 
-- **Select and annotate** a region at full resolution. Resize it with eight handles. Draw freehand, add lines and arrows, highlight, pixelate, or number steps.
+- **Select and annotate** a region at full resolution. Resize it with eight handles. Draw freehand, add lines and arrows, number steps, or highlight with a straight stripe, box, or freehand stroke.
 - **Edit text and fills** by selecting a label, rectangle, or ellipse and changing its background color and opacity. Double-click text to edit it. Drag the side handle to wrap text or the corner to resize it.
-- **Copy, save, or pin** a screenshot. Quick Save creates a timestamped PNG. Pinned images stay above other windows and zoom with the scroll wheel.
+- **Choose colors** with the color dot. **Apply** sets the current color, **Add** also saves a swatch, and **Reset** restores the defaults. Text has five paired ink and background presets. It starts with near-white on dark slate.
+- **Redact sensitive pixels** with **B**. Cover the entire secret with **Noise** or **Solid**. Both replace the original screenshot pixels in the exported image. **Mosaic** is a visual effect and can reveal text. No screenshot markup protects live recordings.
+- **Copy, save, or pin** a screenshot. The first **Ctrl+S** asks for a folder. Later saves create timestamped PNGs there. To switch folders, use **Browse** next to Screenshots in the hub. Pinned images stay above other windows and zoom with the scroll wheel.
 - **Record an area, display, or window** at 15, 24, 30, or 60 fps. Choose microphone, system audio, both, or silence. Use **Recover** to salvage an interrupted capture.
 - **Automate captures** with `bin\screen.cmd`. The CLI also supports annotations, timed zooms, review bundles, and recovery.
 
@@ -35,12 +37,12 @@ The hub normally stays hidden during capture. The floating bar shows the timer a
 | --- | --- |
 | `Print Screen` | Trigger area screenshot overlay (when tray resident is running) |
 | `Shift+Print Screen` | Trigger overlay pre-selected to the primary monitor (when tray resident is running) |
-| `V` `P` `L` `A` `R` `O` `H` `T` `B` `N` | Switch tool (Select, Pen, Line, Arrow, Rect, Ellipse, Highlight, Text, Blur, Step) |
+| `V` `P` `L` `A` `R` `O` `H` `T` `B` `N` | Switch tool (Select, Pen, Line, Arrow, Rect, Ellipse, Highlight, Text, Redact, Step) |
 | `Shift` + drag | Snap Line/Arrow to 45 degrees; constrain Rect/Ellipse to 1:1 |
 | `Mouse Wheel` | Resize active text font size or stroke width |
 | `Ctrl+A` | Select the full screen |
 | `Ctrl+C` | Copy annotated selection to clipboard |
-| `Ctrl+S` / `Ctrl+Shift+S` | Save As dialog / Quick Save lossless PNG |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save lossless PNG / Save As dialog |
 | `Ctrl+R` | Start recording the selected region |
 | `Ctrl+P` | Pin selection as an always-on-top floating window |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo annotation edit |
@@ -75,7 +77,9 @@ Optionally add `bin\` to your user `PATH` so `screen` works from any terminal:
 
 Keep the checkout in place after installation. The installed app uses its Python recording engine. Run the installer again if you move the folder.
 
-Left-click the tray icon or run `screen capture` for area capture. Right-click the icon for recording and exit options. Open the hub from the **Shutterpane** desktop shortcut or **ScreenTools.cmd**.
+Shutterpane starts in the notification area when you sign in to Windows. Look under **Show hidden icons** by the clock. Closing the hub leaves Print Screen active. If Explorer is still starting or another app temporarily holds the key, Shutterpane retries registration.
+
+Left-click the tray icon for area capture. Right-click for recording, the hub, or **Exit Shutterpane**. To restart after exiting, open the **Shutterpane** desktop shortcut. The default installation restores the tray listener when you open the hub. You can close the hub immediately.
 
 ## CLI usage
 
@@ -101,7 +105,7 @@ Saved screenshots and recordings share `screen annotate` for crop, text, arrows,
 
 ## Privacy and local execution
 
-All capture, annotation, clipboard export, audio mixing, and video encoding run locally on your machine. When installed with default options, `Shutterpane.exe --tray` runs solely as a lightweight local Win32 tray icon listening for `Print Screen` and `Shift+Print Screen` (opt out with `-NoStartup -NoLaunchTray` or remove with `.\uninstall-desktop.ps1`). No network listener is opened, and nothing is uploaded. Preferences (`settings.json`) stay in `%LOCALAPPDATA%\Shutterpane`.
+All capture, annotation, clipboard export, audio mixing, and video encoding run locally. The tray process keeps the renderer ready and waits for a capture request. It opens no network listener and uploads nothing. Preferences (`settings.json`) stay in `%LOCALAPPDATA%\Shutterpane`.
 
 ## Development
 

@@ -65,7 +65,7 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter.line_segment([pt + dy, pt], stroke);
                 painter.line_segment([pt, pt + dx], stroke);
             }
-            painter.circle_filled(c, side * 0.16, Color32::from_rgb(240, 138, 116));
+            painter.circle_filled(c, side * 0.16, Color32::from_rgb(97, 226, 198));
         }
         Icon::Crop => {
             let m = side * 0.16;

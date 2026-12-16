@@ -87,6 +87,8 @@ function Publish-File([string]$path, [string]$destination) {
 }
 
 try {
+    $icon = Join-Path $installDir 'Shutterpane.ico'
+    Publish-File (Join-Path $PSScriptRoot 'screen-tools.ico') $icon
     Publish-File $source $exe
 } catch [System.IO.IOException] {
     throw "Could not replace Shutterpane. Close any running Shutterpane window and retry setup. $($_.Exception.Message)"
@@ -102,7 +104,7 @@ function Write-Shortcut([string]$file, [string]$arguments = '') {
     $shortcut.TargetPath = $exe
     $shortcut.Arguments = $arguments
     $shortcut.WorkingDirectory = $installDir
-    $shortcut.IconLocation = "$exe,0"
+    $shortcut.IconLocation = "$icon,0"
     $shortcut.Description = 'Shutterpane screenshots, markup, and screen recording'
     $shortcut.Save()
 }

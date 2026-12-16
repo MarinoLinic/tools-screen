@@ -193,7 +193,7 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Highlighter => "Highlight",
             Tool::Text => "Text",
-            Tool::Blur => "Blur",
+            Tool::Blur => "Redact",
             Tool::Step => "Step",
         }
     }
@@ -218,6 +218,48 @@ impl Tool {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskStyle {
+    #[default]
+    Noise,
+    Solid,
+    Mosaic,
+}
+
+impl MaskStyle {
+    // The texture depends only on the mark seed and tile position, never on the screenshot.
+    pub fn tile(self, seed: u32, x: u32, y: u32) -> [u8; 4] {
+        if self == Self::Solid {
+            return [18, 22, 30, 255];
+        }
+        let mut v = seed ^ x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b);
+        v = (v ^ (v >> 16)).wrapping_mul(0x7feb352d);
+        let shade = ((v ^ (v >> 15)) % 46) as u8;
+        [26 + shade, 32 + shade, 43 + shade, 255]
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HighlightStyle {
+    #[default]
+    Line,
+    Box,
+    Freehand,
+}
+
+impl HighlightStyle {
+    pub fn rect(self, points: &[[f32; 2]], stroke: f32) -> Option<([f32; 2], [f32; 2])> {
+        let a = *points.first()?;
+        let b = *points.last()?;
+        let half = (stroke * 1.2).clamp(8.0, 28.0);
+        match self {
+            Self::Line => Some(([a[0].min(b[0]), a[1] - half], [a[0].max(b[0]), a[1] + half])),
+            Self::Box => Some(([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])])),
+            Self::Freehand => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Annotation {
     Pen {
@@ -226,6 +268,8 @@ pub enum Annotation {
         stroke: f32,
     },
     Highlighter {
+        #[serde(default)]
+        style: HighlightStyle,
         points: Vec<[f32; 2]>,
         color: [u8; 4],
         stroke: f32,
@@ -268,6 +312,10 @@ pub enum Annotation {
         min: [f32; 2],
         max: [f32; 2],
         block_size: u32,
+        #[serde(default)]
+        style: MaskStyle,
+        #[serde(default)]
+        seed: u32,
     },
     Step {
         center: [f32; 2],
@@ -279,6 +327,11 @@ pub enum Annotation {
 
 impl Annotation {
     pub fn bounding_box(&self) -> ([f32; 2], [f32; 2]) {
+        if let Annotation::Highlighter { style, points, stroke, .. } = self
+            && let Some(bounds) = style.rect(points, *stroke)
+        {
+            return bounds;
+        }
         match self {
             Annotation::Pen { points, stroke, .. }
             | Annotation::Highlighter { points, stroke, .. } => {
@@ -358,7 +411,10 @@ impl Annotation {
                 let r = (*stroke * 0.6).max(tolerance);
                 hit_polyline(points, pt, r)
             }
-            Annotation::Highlighter { points, stroke, .. } => {
+            Annotation::Highlighter { points, stroke, style, .. } => {
+                if let Some((a, b)) = style.rect(points, *stroke) {
+                    return pt[0] >= a[0] && pt[0] <= b[0] && pt[1] >= a[1] && pt[1] <= b[1];
+                }
                 let r = ((*stroke * 2.4).clamp(16.0, 56.0) * 0.5).max(tolerance);
                 hit_polyline(points, pt, r)
             }
@@ -505,6 +561,16 @@ impl Annotation {
                 *block_size = next;
                 changed
             }
+        }
+    }
+
+    pub fn ink(&self) -> Option<[u8; 4]> {
+        match self {
+            Annotation::Pen { color, .. } | Annotation::Highlighter { color, .. }
+            | Annotation::Line { color, .. } | Annotation::Arrow { color, .. }
+            | Annotation::Rect { color, .. } | Annotation::Ellipse { color, .. }
+            | Annotation::Text { color, .. } | Annotation::Step { color, .. } => Some(*color),
+            Annotation::Blur { .. } => None,
         }
     }
 
