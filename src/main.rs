@@ -9,6 +9,12 @@ fn parse_mode() -> Result<LaunchMode> {
     let Some(first) = args.next() else {
         return Ok(LaunchMode::Hub);
     };
+    if first == "--tray" {
+        if let Some(extra) = args.next() {
+            anyhow::bail!("Unknown --tray option: {}", extra.to_string_lossy());
+        }
+        return Ok(LaunchMode::Tray);
+    }
     if first == "--capture" {
         let mut preselect_primary = false;
         let mut record_area = false;

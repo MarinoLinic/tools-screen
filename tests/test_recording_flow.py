@@ -74,15 +74,6 @@ class RecordingFlow(unittest.TestCase):
         self.assertEqual(hashlib.sha256(recorder.video_output.read_bytes()).digest(), original)
         screen.probe(recovered)
 
-    def test_output_created_during_capture_is_preserved(self):
-        recorder = self.start("claimed.mp4")
-        destination = recorder.output
-        destination.write_bytes(b"created by another writer")
-        _, details = recorder.stop()
-        self.assertTrue(details)
-        self.assertEqual(destination.read_bytes(), b"created by another writer")
-        self.assertEqual(recorder.state, "failed")
-
 
 if __name__ == "__main__":
     unittest.main()

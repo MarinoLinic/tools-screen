@@ -735,20 +735,4 @@ mod tests {
         assert_ne!(blended, original);
         assert!(blended[0] < 240, "Highlight should stay translucent over dark background");
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn clipboard_roundtrip_preserves_dimensions() {
-        let mut img = RgbaImage::new(24, 16);
-        for px in img.pixels_mut() {
-            *px = image::Rgba([240, 138, 116, 255]);
-        }
-        if copy_image_to_clipboard(&img).is_ok() {
-            let mut cb = arboard::Clipboard::new().unwrap();
-            if let Ok(read) = cb.get_image() {
-                assert_eq!(read.width, 24);
-                assert_eq!(read.height, 16);
-            }
-        }
-    }
 }

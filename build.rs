@@ -4,7 +4,7 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut resource = winresource::WindowsResource::new();
         resource
-            .set_icon("screen-tools.ico")
+            .set_icon_with_id("screen-tools.ico", "1")
             .set("ProductName", "Shutterpane")
             .set(
                 "FileDescription",

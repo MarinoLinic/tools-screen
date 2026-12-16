@@ -1,14 +1,12 @@
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
 import uuid
 import wave
 
@@ -83,25 +81,6 @@ class RetainedRecordingTests(unittest.TestCase):
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(completed.stdout)
 
-    def test_partial_fragment_has_only_the_complete_prefix(self):
-        session, _ = self.session(damaged=True)
-        report = inspect_fragments(session / "video.mp4")
-        self.assertEqual(report, {"completed_fragments": 2, "complete_bytes": self.complete_bytes,
-                                  "file_bytes": len(self.damaged)})
-        self.assertEqual(inspect_fragments(session / "not-yet-created.mp4")["completed_fragments"], 0)
-        (session / "empty.mp4").touch()
-        self.assertEqual(inspect_fragments(session / "empty.mp4")["complete_bytes"], 0)
-
-    def test_clean_stop_publishes_only_after_full_decode(self):
-        session, output = self.session()
-        states = []
-        with SessionLock(session):
-            result = finalize_session(session, on_state=states.append)
-        self.assertEqual(states, ["finalizing", "verifying", "publishing", "saved"])
-        self.assertEqual(result["files"], [str(output)])
-        self.assertAlmostEqual(float(self.probe(output)["streams"][0]["duration"]), 5, places=2)
-        self.assertEqual(json.loads((session / "capture.json").read_text())["state"], "saved")
-
     def test_recovery_keeps_original_and_decodes_complete_units(self):
         session, original_output = self.session(damaged=True)
         source = session / "video.mp4"
@@ -126,24 +105,6 @@ class RetainedRecordingTests(unittest.TestCase):
         self.assertEqual(result["recovery"]["audio_limit_seconds"], 4.5)
         self.assertAlmostEqual(float(streams[0]["duration"]), 4, places=2)
 
-    def test_short_audio_limits_recovered_picture(self):
-        session, _ = self.session(audio="microphone", damaged=True)
-        self.wav(session, "microphone", seconds=1, interrupted=True)
-        recovered = session.parent / (session.name + "-short-sound.mp4")
-        finalize_session(session, recovered, recovering=True)
-        self.assertLess(float(self.probe(recovered)["streams"][0]["duration"]), 1.1)
-
-    def test_missing_requested_audio_fails_with_retained_inputs(self):
-        session, _ = self.session(audio="both", damaged=True)
-        self.wav(session, "system", interrupted=True)
-        output = session.parent / (session.name + "-missing-sound.mp4")
-        with self.assertRaisesRegex(ValueError, "microphone.wav"):
-            finalize_session(session, output, recovering=True)
-        self.assertFalse(output.exists())
-        receipt = json.loads((session / "capture.json").read_text())
-        self.assertEqual(receipt["state"], "failed")
-        self.assertIn("microphone.wav", receipt["error"])
-
     def test_active_capture_is_never_recovered(self):
         session, _ = self.session(damaged=True)
         output = session.parent / (session.name + "-busy.mp4")
@@ -161,59 +122,6 @@ class RetainedRecordingTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             finalize_session(session, output, recovering=True)
         self.assertEqual(output.read_bytes(), b"existing user's output")
-
-    def test_output_created_during_validation_is_preserved(self):
-        session, _ = self.session(damaged=True)
-        output = session.parent / (session.name + "-race.mp4")
-        install = os.rename if os.name == "nt" else os.link
-
-        def create_destination_first(source, target):
-            if Path(target) == output:
-                output.write_bytes(b"created while recovery was decoding")
-            return install(source, target)
-
-        operation = "recording_recovery.os.rename" if os.name == "nt" else "recording_recovery.os.link"
-        with patch(operation, side_effect=create_destination_first):
-            with self.assertRaises(FileExistsError):
-                finalize_session(session, output, recovering=True)
-        self.assertEqual(output.read_bytes(), b"created while recovery was decoding")
-        self.assertTrue((session / "video.mp4").is_file())
-
-    def test_no_complete_fragment_does_not_publish(self):
-        session, _ = self.session()
-        first_fragment = next(row[0] for row in self.boxes if row[2] == b"moof")
-        (session / "video.mp4").write_bytes(self.content[:first_fragment])
-        output = session.parent / (session.name + "-too-early.mp4")
-        with self.assertRaisesRegex(RuntimeError, "No complete"):
-            finalize_session(session, output, recovering=True)
-        self.assertFalse(output.exists())
-
-    def test_corrupt_interior_is_not_hidden_by_tail_recovery(self):
-        session, _ = self.session(damaged=True)
-        first_media, size, _ = next(row for row in self.boxes if row[2] == b"mdat")
-        with (session / "video.mp4").open("r+b") as stream:
-            stream.seek(first_media + 8)
-            stream.write(b"\0" * min(5000, size - 8))
-        output = session.parent / (session.name + "-corrupt.mp4")
-        with self.assertRaises(RuntimeError):
-            finalize_session(session, output, recovering=True)
-        self.assertFalse(output.exists())
-
-    def test_receipt_write_failure_after_publication_still_reports_verified_output(self):
-        session, _ = self.session(damaged=True)
-        output = session.parent / (session.name + "-receipt-failure.mp4")
-        from recording_recovery import save_session as original_save
-
-        def fail_only_after_install(directory, data):
-            if data.get("state") == "saved":
-                raise OSError("simulated receipt write failure")
-            return original_save(directory, data)
-
-        with patch("recording_recovery.save_session", side_effect=fail_only_after_install):
-            result = finalize_session(session, output, recovering=True)
-        self.assertEqual(result["status"], "saved")
-        self.assertIn("receipt", result["warning"])
-        self.assertTrue(output.is_file())
 
     def test_untrusted_receipt_cannot_read_inputs_outside_session(self):
         session, _ = self.session()

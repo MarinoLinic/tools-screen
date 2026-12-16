@@ -54,6 +54,7 @@ const AMBER: Color32 = Color32::from_rgb(240, 185, 66);
 #[derive(Debug, Clone)]
 pub enum LaunchMode {
     Hub,
+    Tray,
     CaptureQuick {
         preselect_primary: bool,
         record_area: bool,
@@ -251,10 +252,14 @@ pub fn app_icon() -> egui::IconData {
 
 pub fn run(mode: LaunchMode) -> Result<()> {
     platform::enable_dpi_awareness();
+    if matches!(mode, LaunchMode::Tray) {
+        return crate::tray::run_tray();
+    }
     let settings = AppSettings::load();
     let fonts = FontCache::load();
 
     match mode {
+        LaunchMode::Tray => unreachable!(),
         LaunchMode::Hub => run_hub(settings, fonts, None),
         LaunchMode::CaptureQuick {
             preselect_primary,

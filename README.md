@@ -1,5 +1,8 @@
 # Shutterpane
 
+[![CI](https://github.com/MarinoLinic/tools-screen/actions/workflows/ci.yml/badge.svg)](https://github.com/MarinoLinic/tools-screen/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Fast Windows region screenshots, vector markup, pinned captures, and recoverable MP4 screen recording, paired with a scriptable `screen` CLI.
 
 ![Shutterpane capture overlay with markup tools and selection actions](docs/screenshots/shutterpane-overlay.png)
@@ -26,6 +29,8 @@ Floating recording HUD (`WDA_EXCLUDEFROMCAPTURE` keeps it out of recordings):
 
 | Shortcut | Action |
 | --- | --- |
+| `Print Screen` | Trigger area screenshot overlay (when tray resident is running) |
+| `Shift+Print Screen` | Trigger overlay pre-selected to the primary monitor (when tray resident is running) |
 | `V` `P` `L` `A` `R` `O` `H` `T` `B` `N` | Switch tool (Select, Pen, Line, Arrow, Rect, Ellipse, Highlight, Text, Blur, Step) |
 | `Shift` + drag | Snap Line/Arrow to 45 degrees; constrain Rect/Ellipse to 1:1 |
 | `Mouse Wheel` | Resize active text font size or stroke width |
@@ -46,10 +51,16 @@ Prerequisites:
 - **Python 3.12** (no third-party Python packages required)
 - **FFmpeg** and **FFprobe** on `PATH`
 
-Build and install the desktop app and shortcuts (`%LOCALAPPDATA%\Programs\Shutterpane\Shutterpane.exe`, Start Menu, and Desktop shortcut):
+Build and install the desktop app, shortcuts (`%LOCALAPPDATA%\Programs\Shutterpane\Shutterpane.exe`, Start Menu, Desktop, and Startup `--tray` icon), and launch the lightweight system tray listener:
 
 ```powershell
 .\install-desktop.ps1
+```
+
+If Windows opens Snipping Tool instead of letting Shutterpane claim `Print Screen`, pass `-ClaimPrintScreen` once (sets `PrintScreenKeyForSnippingEnabled = 0` under `HKCU\Control Panel\Keyboard`), or skip the tray resident with `-NoStartup -NoLaunchTray`. Uninstall later with:
+
+```powershell
+.\uninstall-desktop.ps1
 ```
 
 Optionally add `bin\` to your user `PATH` so `screen` works from any terminal:
@@ -58,7 +69,7 @@ Optionally add `bin\` to your user `PATH` so `screen` works from any terminal:
 .\Setup.cmd
 ```
 
-Double-click **Shutterpane** on your Desktop, or run **ScreenTools.cmd** in the repository folder, or run `screen capture` to jump straight into the screen selection overlay. Shutterpane registers no global hotkeys and installs no startup background services, so existing screenshot utilities keep their key bindings untouched.
+Press **Print Screen** anytime (left-click the tray icon for area capture, right-click for Hub/Recording/Exit), double-click **Shutterpane** on your Desktop, run **ScreenTools.cmd** in the repository folder, or run `screen capture`.
 
 ## CLI usage
 
@@ -84,7 +95,7 @@ Saved screenshots and recordings share `screen annotate` for crop, text, arrows,
 
 ## Privacy and local execution
 
-All capture, annotation, clipboard export, audio mixing, and video encoding run locally on your machine. Nothing runs at Windows startup, no network listener is opened, and nothing is uploaded. Preferences (`settings.json`) stay in `%LOCALAPPDATA%\Shutterpane`.
+All capture, annotation, clipboard export, audio mixing, and video encoding run locally on your machine. When installed with default options, `Shutterpane.exe --tray` runs solely as a lightweight local Win32 tray icon listening for `Print Screen` and `Shift+Print Screen` (opt out with `-NoStartup -NoLaunchTray` or remove with `.\uninstall-desktop.ps1`). No network listener is opened, and nothing is uploaded. Preferences (`settings.json`) stay in `%LOCALAPPDATA%\Shutterpane`.
 
 ## Development
 

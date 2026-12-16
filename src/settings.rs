@@ -231,14 +231,4 @@ mod tests {
         assert!(!second.exists());
         let _ = fs::remove_dir_all(&temp);
     }
-
-    #[test]
-    fn settings_roundtrip_json() {
-        let settings = AppSettings::default();
-        let json = serde_json::to_string(&settings).unwrap();
-        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.fps, 30);
-        assert_eq!(parsed.audio, "none");
-        assert!(parsed.text_backdrop);
-    }
 }

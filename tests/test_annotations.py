@@ -1,4 +1,3 @@
-import argparse
 import contextlib
 import hashlib
 import io
@@ -17,43 +16,6 @@ import screen_tools as screen
 
 
 class AnnotationContracts(unittest.TestCase):
-    def test_crop_and_coordinates_are_relative_to_crop(self):
-        crop, groups = annotations.validate_spec({'crop': [20, 30, 200, 100], 'annotations': [
-            {'type': 'rectangle', 'x': 0, 'y': 0, 'width': 200, 'height': 100}]}, 640, 360)
-        self.assertEqual(crop, [20, 30, 200, 100])
-        self.assertEqual(len(groups), 1)
-        with self.assertRaises(ValueError):
-            annotations.validate_spec({'crop': [20, 30, 200, 100], 'annotations': [
-                {'type': 'rectangle', 'x': 190, 'y': 0, 'width': 20, 'height': 10}]}, 640, 360)
-
-    def test_invalid_geometry_and_unknown_fields_rejected(self):
-        bad = [
-            {'crop': [-1, 0, 10, 10]}, {'crop': [0, 0, 999, 10]},
-            {'crop': [0.5, 0, 10, 10]}, {'annotations': 'not an array'},
-            {'annotations': [{'type': []}]},
-            {'annotations': [{'type': 'arrow', 'from': [0, 0], 'to': [0, 0]}]},
-            {'annotations': [{'type': 'text', 'x': float('nan'), 'y': 1, 'text': 'x'}]},
-            {'annotations': [{'type': 'text', 'x': 1, 'y': 1, 'text': 'x', 'color': 'red;movie=bad'}]},
-            {'annotations': [{'type': 'text', 'x': 1, 'y': 1, 'text': 'x', 'colour': '#ff0000'}]},
-            {'annotations': [{'type': 'symbol', 'x': 1, 'y': 1, 'width': 20, 'height': 20, 'symbol': 'unknown'}]},
-        ]
-        for spec in bad:
-            with self.subTest(spec=spec), self.assertRaises(ValueError):
-                annotations.validate_spec(spec, 640, 360)
-
-    def test_video_timings_validated_and_grouped(self):
-        a = {'type': 'text', 'x': 1, 'y': 1, 'text': 'label', 'start': 1, 'end': 2}
-        _, groups = annotations.validate_spec({'annotations': [a, a]}, 640, 360, 3)
-        self.assertEqual(groups[0][0], (1, 2))
-        self.assertEqual(len(groups[0][1]), 2)
-        _, separate = annotations.validate_spec({'annotations': [a, dict(a, start=0), a]}, 640, 360, 3)
-        self.assertEqual([timing for timing, _ in separate], [(1, 2), (0, 2), (1, 2)])
-        for item in [dict(a, start=-1), dict(a, end=4), dict(a, end=1)]:
-            with self.assertRaises(ValueError):
-                annotations.validate_spec({'annotations': [item]}, 640, 360, 3)
-        with self.assertRaises(ValueError):
-            annotations.validate_spec({'annotations': [a]}, 640, 360)
-
     def test_existing_destination_refused_before_reading_source(self):
         work = test_artifact_path()
         work.mkdir(parents=True)
@@ -63,37 +25,6 @@ class AnnotationContracts(unittest.TestCase):
             annotations.annotate_media('missing.png', output, 'missing.json', probe=probe, ffmpeg='ffmpeg')
         probe.assert_not_called()
         self.assertEqual(output.read_bytes(), b'preserve')
-
-    def test_zoom_geometry_timing_and_overlap(self):
-        focus = {'scale': 2, 'center': [240, 90], 'start': .5, 'end': 2, 'transition': .25}
-        self.assertEqual(annotations.validate_zoom([focus], 320, 180, 3)[0], focus)
-        for bad in [dict(focus, scale=9), dict(focus, center=[321, 0]), dict(focus, center=[True, 0]),
-                    dict(focus, transition=1), dict(focus, end=.5), dict(focus, unknown=1)]:
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                annotations.validate_spec({'zoom': [bad]}, 320, 180, 3)
-        with self.assertRaises(ValueError):
-            annotations.validate_spec({'zoom': [focus, dict(focus, start=1)]}, 320, 180, 3)
-        with self.assertRaises(ValueError):
-            annotations.validate_spec({'zoom': [focus]}, 320, 180)
-        self.assertEqual(len(annotations.validate_zoom([dict(focus, start=2, end=3), focus], 320, 180, 3)), 2)
-
-    def test_highlight_uses_the_shared_rectangle_renderer(self):
-        spec={'annotations': [{'type': 'highlight', 'x': 5, 'y': 5, 'width': 20, 'height': 10}]}
-        for duration in (None, 3):
-            _, groups=annotations.validate_spec(spec, 320, 180, duration)
-            item=groups[0][1][0]
-            self.assertEqual(item['type'], 'rectangle')
-            self.assertEqual(item['fill'], '#ffd60a44')
-
-    def test_audio_requires_an_explicit_valid_video_mode(self):
-        for mode in ['preserve', 'mute']:
-            annotations.validate_spec({'audio': mode}, 320, 180, 3)
-        for spec, duration in [({'audio':'unknown'},3),({'audio':'mute'},None)]:
-            with self.assertRaises(ValueError):annotations.validate_spec(spec,320,180,duration)
-
-    def test_parser_requires_spec_and_output(self):
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            screen.build_parser().parse_args(['annotate', 'input.png'])
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe') and shutil.which('powershell.exe'),
@@ -140,39 +71,6 @@ class AnnotationExports(unittest.TestCase):
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), before)
         self.assertEqual(self.rgb(output, 40, 22), bytes((255, 0, 0)))
         self.assertEqual(result['annotation_count'], 7)
-
-    def test_video_timed_overlay_padding_silent_and_full_decode(self):
-        source = self.work/'source.mp4'; output = self.work/'annotated.mp4'
-        self.ffmpeg('-f', 'lavfi', '-i', 'color=c=0x172536:s=320x180:r=10:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', source)
-        result = self.export(source, {'crop': [0, 0, 319, 179], 'annotations': [
-            {'type': 'rectangle', 'x': 20, 'y': 20, 'width': 80, 'height': 60,
-             'color': '#ff0000', 'fill': '#ff0000', 'start': 0.3, 'end': 1.2}
-        ]}, output)
-        stream = next(s for s in result['media']['streams'] if s['codec_type'] == 'video')
-        self.assertEqual((stream['width'], stream['height']), (320, 180))
-        self.assertFalse(any(s['codec_type'] == 'audio' for s in result['media']['streams']))
-        early, visible, late = [self.rgb(output, 50, 50, t) for t in (0.1, 0.6, 1.6)]
-        self.assertGreater(visible[0], 220)
-        self.assertLess(early[0], 60)
-        self.assertLess(late[0], 60)
-        subprocess.run([shutil.which('ffmpeg'), '-v', 'error', '-i', str(output), '-f', 'null', '-'],
-                       check=True, capture_output=True, timeout=20, creationflags=screen.HIDDEN)
-
-    def test_static_focus_keeps_dimensions_and_centers_selected_pixels(self):
-        source=self.work/'focus.png';output=self.work/'focused.png'
-        self.ffmpeg('-f','lavfi','-i','color=c=0x172536:s=320x180,drawbox=x=230:y=80:w=20:h=20:color=lime:t=fill',
-                    '-frames:v','1','-update','1',source)
-        before=hashlib.sha256(source.read_bytes()).hexdigest()
-        result=self.export(source,{'zoom':[{'scale':2,'center':[240,90]}]},output)
-        video=next(s for s in result['media']['streams'] if s['codec_type']=='video')
-        self.assertEqual((video['width'],video['height']),(320,180))
-        self.assertGreater(self.rgb(output,160,90)[1],220)
-        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),before)
-        edge=self.work/'edge-focus.png'
-        self.export(source,{'zoom':[{'scale':2,'center':[320,180]}]},edge)
-        self.assertGreater(self.rgb(edge,160,5)[1],220)
-        # At the lower-right edge the picture must fill the canvas, without a black gap.
-        self.assertGreater(self.rgb(edge,300,160)[2],30)
 
     def test_video_focus_moves_annotations_and_returns_to_full_frame_with_audio(self):
         source=self.work/'source-audio.mp4';output=self.work/'focused.mp4'

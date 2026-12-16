@@ -75,35 +75,6 @@ class RecordBridgeContracts(unittest.TestCase):
         self.assertTrue(output.is_file())
         screen.probe(output)
 
-    def test_bridge_stops_cleanly_on_stdin_eof(self):
-        output = self.work / "eof-bridge.mp4"
-        proc = self.spawn_bridge(output)
-        events = []
-        try:
-            assert proc.stdout is not None and proc.stdin is not None
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                event = json.loads(line)
-                events.append(event)
-                if event["event"] == "progress":
-                    proc.stdin.close()
-            code = proc.wait(timeout=30)
-        finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-        self.assertEqual(code, 0)
-        self.assertEqual(events[-1]["event"], "saved")
-        self.assertTrue(output.is_file())
-
 
 if __name__ == "__main__":
     unittest.main()

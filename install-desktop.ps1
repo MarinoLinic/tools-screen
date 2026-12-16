@@ -1,6 +1,9 @@
 param(
     [switch]$SkipBuild,
-    [switch]$NoDesktopShortcut
+    [switch]$NoDesktopShortcut,
+    [switch]$NoStartup,
+    [switch]$NoLaunchTray,
+    [switch]$ClaimPrintScreen
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +50,30 @@ $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Shutterpane'
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 $exe = Join-Path $installDir 'Shutterpane.exe'
 
+# Gracefully close an active tray resident so the executable can be upgraded cleanly.
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class InstallerWin32 {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowW(IntPtr lpClassName, string lpWindowName);
+    [DllImport("user32.dll")]
+    public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+"@
+$trayHwnd = [InstallerWin32]::FindWindowW([IntPtr]::Zero, 'Shutterpane Tray')
+if ($trayHwnd -ne [IntPtr]::Zero) {
+    [void][InstallerWin32]::PostMessageW($trayHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ([InstallerWin32]::FindWindowW([IntPtr]::Zero, 'Shutterpane Tray') -eq [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 100
+    }
+}
+Get-Process Shutterpane -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $exe } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+
 function Publish-File([string]$path, [string]$destination) {
     $staged = "$destination.$([guid]::NewGuid().ToString('N')).new"
     Copy-Item -LiteralPath $path -Destination $staged
@@ -66,12 +93,12 @@ try {
 [IO.File]::WriteAllText((Join-Path $installDir 'repo_path.txt'), $PSScriptRoot, [Text.UTF8Encoding]::new($false))
 
 $shell = New-Object -ComObject WScript.Shell
-function Write-Shortcut([string]$file) {
+function Write-Shortcut([string]$file, [string]$arguments = '') {
     $parent = Split-Path -Parent $file
     if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
     $shortcut = $shell.CreateShortcut($file)
     $shortcut.TargetPath = $exe
-    $shortcut.Arguments = ''
+    $shortcut.Arguments = $arguments
     $shortcut.WorkingDirectory = $installDir
     $shortcut.IconLocation = "$exe,0"
     $shortcut.Description = 'Shutterpane screenshots, markup, and screen recording'
@@ -82,6 +109,18 @@ Write-Shortcut (Join-Path $PSScriptRoot 'Shutterpane.lnk')
 Write-Shortcut (Join-Path ([Environment]::GetFolderPath('Programs')) 'Shutterpane.lnk')
 if (-not $NoDesktopShortcut) {
     Write-Shortcut (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Shutterpane.lnk')
+}
+if (-not $NoStartup) {
+    Write-Shortcut (Join-Path ([Environment]::GetFolderPath('Startup')) 'Shutterpane.lnk') '--tray'
+}
+if ($ClaimPrintScreen) {
+    $kbPath = 'HKCU:\Control Panel\Keyboard'
+    if (Test-Path -LiteralPath $kbPath) {
+        Set-ItemProperty -Path $kbPath -Name 'PrintScreenKeyForSnippingEnabled' -Value 0 -Type DWord -Force
+    }
+}
+if (-not $NoLaunchTray) {
+    Start-Process -FilePath $exe -ArgumentList '--tray' -WorkingDirectory $installDir
 }
 
 Write-Output "Installed Shutterpane: $exe"

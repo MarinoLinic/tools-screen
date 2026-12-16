@@ -6,3 +6,4 @@ pub mod platform;
 pub mod recorder_bridge;
 pub mod render;
 pub mod settings;
+pub mod tray;

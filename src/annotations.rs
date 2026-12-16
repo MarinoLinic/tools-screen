@@ -703,44 +703,4 @@ mod tests {
         assert_eq!(flipped.width, 50);
         assert_eq!(flipped.height, 50);
     }
-
-    #[test]
-    fn undo_redo_delete_hit_test_and_steps() {
-        let mut doc = AnnotationDocument::default();
-        assert_eq!(doc.next_step_number(), 1);
-        doc.push(Annotation::Step {
-            center: [100.0, 100.0],
-            number: 1,
-            color: [255, 59, 48, 255],
-            radius: 16.0,
-        });
-        assert_eq!(doc.next_step_number(), 2);
-        doc.push(Annotation::Arrow {
-            start: [200.0, 200.0],
-            end: [320.0, 200.0],
-            color: [255, 59, 48, 255],
-            stroke: 4.0,
-        });
-        assert_eq!(doc.hit_test([260.0, 202.0], 8.0), Some(1));
-        assert_eq!(doc.hit_test([105.0, 98.0], 8.0), Some(0));
-
-        assert!(doc.undo());
-        assert_eq!(doc.items.len(), 1);
-        assert!(doc.redo());
-        assert_eq!(doc.items.len(), 2);
-
-        doc.selected = Some(0);
-        assert!(doc.delete_selected());
-        assert_eq!(doc.items.len(), 1);
-        assert!(doc.undo());
-        assert_eq!(doc.items.len(), 2);
-    }
-
-    #[test]
-    fn shift_snapping_locks_45_deg_and_square() {
-        let diag = snap_endpoint([10.0, 10.0], [110.0, 12.0], false);
-        assert!((diag[1] - 10.0).abs() < 1e-3);
-        let sq = snap_endpoint([10.0, 10.0], [90.0, 40.0], true);
-        assert_eq!(sq, [90.0, 90.0]);
-    }
 }

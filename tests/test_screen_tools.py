@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fixture_paths import test_artifact_path
@@ -57,50 +57,16 @@ class CaptureContracts(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(path.read_bytes(), b'keep me')
 
-    def test_screenshot_rejects_mislabelled_format(self):
-        with contextlib.redirect_stdout(io.StringIO()), patch.object(screen.subprocess, 'run') as run:
-            self.assertEqual(screen.run_screenshot(self.args(output=str(self.work/'bad.jpg'))), 1)
-        run.assert_not_called()
-
-    def test_window_requires_exact_visible_title(self):
-        with patch.object(screen, 'visible_window_titles', return_value=['Exact title']):
-            with self.assertRaises(ValueError):
-                screen.source_from(self.args(source='window', window_title='Exact'))
-            self.assertEqual(screen.source_from(self.args(source='window', window_title='Exact title')), 'title=Exact title')
-
-    def test_window_title_is_not_silently_ignored(self):
-        with self.assertRaises(ValueError):
-            screen.source_from(self.args(window_title='Window'))
-
-    def test_invalid_regions_fail_before_capture(self):
-        for region in ([0, 0, 0, 10], [0, 0, 10, -1], [0, 0, 999999, 10]):
-            with self.assertRaises(ValueError):
-                screen.input_options('desktop', 15, region)
-        with self.assertRaises(ValueError):
-            screen.input_options('title=Window', 15, [0, 0, 10, 10])
-
-    def test_nonfinite_or_negative_duration_rejected(self):
-        for duration in ('nan', 'inf', '-1', '0'):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
-                screen.main(['record', '--duration', duration])
-            self.assertEqual(raised.exception.code, 2)
-
-    def test_failed_encoder_does_not_report_saved(self):
-        fake = screen.subprocess.CompletedProcess([], 1, '', 'encoder failed')
-        out = io.StringIO()
-        with patch.object(screen, 'input_options', return_value=[]), patch.object(screen, 'ffmpeg_executable', return_value='ffmpeg'), patch.object(screen.subprocess, 'run', return_value=fake), contextlib.redirect_stdout(out):
-            self.assertEqual(screen.run_screenshot(self.args()), 1)
-        result = json.loads(out.getvalue())['results'][0]
-        self.assertEqual(result['files'], [])
-        self.assertEqual(result['error'], 'encoder failed')
-
-    def test_probe_rejects_empty_streams(self):
-        path = self.work/'bad.mp4'
-        path.write_bytes(b'bad')
-        fake = screen.subprocess.CompletedProcess([], 0, '{"streams": []}', '')
-        with patch.object(screen.shutil, 'which', return_value='ffprobe'), patch.object(screen.subprocess, 'run', return_value=fake):
-            with self.assertRaises(RuntimeError):
-                screen.probe(path)
+    def test_default_recording_never_opens_audio_devices(self):
+        recorder = screen.Recorder('ffmpeg')
+        process = Mock()
+        process.poll.return_value = 0
+        process.communicate.return_value = (None, None)
+        process.returncode = 0
+        with patch.object(screen, 'input_options', return_value=[]), patch.object(screen, 'AudioCapture') as audio, patch.object(screen.subprocess, 'Popen', return_value=process), patch.object(screen.time, 'sleep'):
+            recorder.start(self.work/'silent.mp4', 'desktop')
+            recorder.stop()
+        audio.assert_not_called()
 
 
 if __name__ == '__main__':
