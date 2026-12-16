@@ -10,7 +10,72 @@ fn parse_mode() -> Result<LaunchMode> {
         return Ok(LaunchMode::Hub);
     };
     if first == "--capture" {
-        return Ok(LaunchMode::CaptureQuick);
+        let mut preselect_primary = false;
+        let mut record_area = false;
+        let mut result_file = None;
+        while let Some(arg) = args.next() {
+            if arg == "--full" {
+                preselect_primary = true;
+            } else if arg == "--record-area" {
+                record_area = true;
+            } else if arg == "--result-file" {
+                let path = args
+                    .next()
+                    .map(PathBuf::from)
+                    .context("Provide a result file path after --result-file.")?;
+                result_file = Some(path);
+            } else {
+                anyhow::bail!("Unknown --capture option: {}", arg.to_string_lossy());
+            }
+        }
+        return Ok(LaunchMode::CaptureQuick {
+            preselect_primary,
+            record_area,
+            result_file,
+        });
+    }
+    if first == "--pin" {
+        let image_path = args
+            .next()
+            .map(PathBuf::from)
+            .context("Provide an image path after --pin.")?;
+        let mut delete_after_load = false;
+        for arg in args {
+            if arg == "--temp" {
+                delete_after_load = true;
+            } else {
+                anyhow::bail!("Unknown --pin option: {}", arg.to_string_lossy());
+            }
+        }
+        return Ok(LaunchMode::Pin {
+            image_path,
+            delete_after_load,
+        });
+    }
+    if first == "--hud" {
+        let mut pos = None;
+        while let Some(arg) = args.next() {
+            if arg == "--pos" {
+                let x_raw = args
+                    .next()
+                    .context("Provide X coordinate after --pos.")?;
+                let y_raw = args
+                    .next()
+                    .context("Provide Y coordinate after --pos.")?;
+                let x: f32 = x_raw
+                    .to_string_lossy()
+                    .parse()
+                    .context("Invalid X coordinate for --pos.")?;
+                let y: f32 = y_raw
+                    .to_string_lossy()
+                    .parse()
+                    .context("Invalid Y coordinate for --pos.")?;
+                pos = Some([x, y]);
+            } else {
+                anyhow::bail!("Unknown --hud option: {}", arg.to_string_lossy());
+            }
+        }
+        return Ok(LaunchMode::Hud { pos });
     }
     if first == "--render-review" {
         let scenario = args

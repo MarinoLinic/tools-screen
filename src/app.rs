@@ -11,18 +11,32 @@ use crate::{
     },
 };
 use anyhow::{Context, Result};
+use chrono::Local;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
-    ViewportCommand, ViewportId, pos2, vec2,
+    ViewportCommand, WindowLevel, pos2, vec2,
 };
 use image::RgbaImage;
+use serde::{Deserialize, Serialize};
 use std::{
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const BG: Color32 = Color32::from_rgb(19, 18, 23);
 const CARD: Color32 = Color32::from_rgb(28, 26, 34);
@@ -40,8 +54,59 @@ const AMBER: Color32 = Color32::from_rgb(240, 185, 66);
 #[derive(Debug, Clone)]
 pub enum LaunchMode {
     Hub,
-    CaptureQuick,
-    RenderReview { scenario: String, output: PathBuf },
+    CaptureQuick {
+        preselect_primary: bool,
+        record_area: bool,
+        result_file: Option<PathBuf>,
+    },
+    Pin {
+        image_path: PathBuf,
+        delete_after_load: bool,
+    },
+    Hud {
+        pos: Option<[f32; 2]>,
+    },
+    RenderReview {
+        scenario: String,
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum CaptureOutcomeFile {
+    Cancelled,
+    Copied {
+        width: u32,
+        height: u32,
+        preview_png: Option<PathBuf>,
+    },
+    Saved {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+    },
+    Pinned {
+        width: u32,
+        height: u32,
+    },
+    RecordRegion {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HudState {
+    elapsed: f64,
+    fragments: u32,
+    audio_label: String,
+    stopping: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,30 +130,93 @@ struct RecentItem {
     image: Option<RgbaImage>,
 }
 
-struct PinnedCapture {
-    id: u64,
-    image: RgbaImage,
-    texture: Option<TextureHandle>,
-    zoom: f32,
-    size_dirty: bool,
+struct HudProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stop_rx: mpsc::Receiver<()>,
 }
 
-struct PendingCapture {
-    due: Instant,
-    mode: OverlayMode,
-    preselect_primary: bool,
+impl HudProcess {
+    fn spawn(pos: (f32, f32), initial: &HudState) -> Result<Self> {
+        let exe = std::env::current_exe().context("Locate Shutterpane executable")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--hud")
+            .arg("--pos")
+            .arg(format!("{:.1}", pos.0))
+            .arg(format!("{:.1}", pos.1))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().context("Start floating recording HUD")?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let (tx, rx) = mpsc::channel();
+        if let Some(out) = stdout {
+            thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if line.trim() == "stop" {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+        }
+        let mut hud = Self {
+            child,
+            stdin,
+            stop_rx: rx,
+        };
+        hud.update(initial);
+        Ok(hud)
+    }
+
+    fn update(&mut self, state: &HudState) {
+        if let Some(stdin) = &mut self.stdin
+            && let Ok(line) = serde_json::to_string(state)
+        {
+            let _ = writeln!(stdin, "{line}");
+            let _ = stdin.flush();
+        }
+    }
+}
+
+impl Drop for HudProcess {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 struct ActiveRecording {
     session: Option<RecordingSession>,
+    hud: Option<HudProcess>,
     elapsed: f64,
     fragments: u32,
     phase: String,
     source_label: String,
     audio_label: String,
-    region: Option<SelectionRect>,
-    hud_excluded: bool,
     stopping: bool,
+}
+
+impl ActiveRecording {
+    fn hud_state(&self) -> HudState {
+        HudState {
+            elapsed: self.elapsed,
+            fragments: self.fragments,
+            audio_label: self.audio_label.clone(),
+            stopping: self.stopping,
+        }
+    }
+
+    fn push_hud(&mut self) {
+        let state = self.hud_state();
+        if let Some(hud) = &mut self.hud {
+            hud.update(&state);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,18 +234,11 @@ struct StatusBanner {
 }
 
 enum BackgroundResult {
-    SavedImage {
-        path: PathBuf,
-        image: RgbaImage,
-        from_capture_quick: bool,
+    CaptureCompleted {
+        outcome: CaptureOutcomeFile,
+        image: Option<RgbaImage>,
     },
-    SaveCancelled {
-        from_capture_quick: bool,
-    },
-    SaveError {
-        error: String,
-        from_capture_quick: bool,
-    },
+    SaveCancelled,
     FolderScreenshots(PathBuf),
     FolderRecordings(PathBuf),
     Recovered(Result<PathBuf, String>),
@@ -134,63 +255,17 @@ pub fn run(mode: LaunchMode) -> Result<()> {
     let fonts = FontCache::load();
 
     match mode {
-        LaunchMode::Hub => {
-            let options = eframe::NativeOptions {
-                viewport: ViewportBuilder::default()
-                    .with_inner_size([650.0, 585.0])
-                    .with_min_inner_size([560.0, 500.0])
-                    .with_title("Shutterpane")
-                    .with_app_id("shutterpane")
-                    .with_icon(app_icon()),
-                ..Default::default()
-            };
-            eframe::run_native(
-                "Shutterpane",
-                options,
-                Box::new(move |cc| {
-                    configure_theme(&cc.egui_ctx, &fonts);
-                    Ok(Box::new(ShutterpaneApp::new_hub(settings, fonts)))
-                }),
-            )
-            .map_err(|err| anyhow::anyhow!(err.to_string()))
-        }
-        LaunchMode::CaptureQuick => {
-            let desktop = platform::capture_virtual_desktop()
-                .context("Capture virtual desktop before opening overlay")?;
-            let (vx, vy, vw, vh) = desktop.bounds();
-            let options = eframe::NativeOptions {
-                viewport: ViewportBuilder::default()
-                    .with_decorations(false)
-                    .with_always_on_top()
-                    .with_position([vx as f32, vy as f32])
-                    .with_inner_size([vw as f32, vh as f32])
-                    .with_title("Shutterpane Capture")
-                    .with_app_id("shutterpane")
-                    .with_icon(app_icon()),
-                ..Default::default()
-            };
-            eframe::run_native(
-                "Shutterpane Capture",
-                options,
-                Box::new(move |cc| {
-                    configure_theme(&cc.egui_ctx, &fonts);
-                    let mut app = ShutterpaneApp::new_capture_quick(desktop, settings, fonts);
-                    // Ensure exact DPI-scaled position and size once context is ready.
-                    let ppp = cc.egui_ctx.pixels_per_point().max(1.0);
-                    cc.egui_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                        vx as f32 / ppp,
-                        vy as f32 / ppp,
-                    )));
-                    cc.egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                        vw as f32 / ppp,
-                        vh as f32 / ppp,
-                    )));
-                    app.root_scaled_applied = true;
-                    Ok(Box::new(app))
-                }),
-            )
-            .map_err(|err| anyhow::anyhow!(err.to_string()))
-        }
+        LaunchMode::Hub => run_hub(settings, fonts, None),
+        LaunchMode::CaptureQuick {
+            preselect_primary,
+            record_area,
+            result_file,
+        } => run_capture_overlay(settings, fonts, preselect_primary, record_area, result_file),
+        LaunchMode::Pin {
+            image_path,
+            delete_after_load,
+        } => run_pin_window(settings, fonts, image_path, delete_after_load),
+        LaunchMode::Hud { pos } => run_hud_window(fonts, pos),
         LaunchMode::RenderReview { scenario, output } => {
             let mut review_settings = settings;
             review_settings.screenshots_dir = PathBuf::from(r"Captures\Screenshots");
@@ -198,6 +273,673 @@ pub fn run(mode: LaunchMode) -> Result<()> {
             run_render_review(scenario, output, review_settings, fonts)
         }
     }
+}
+
+fn run_hub(
+    settings: AppSettings,
+    fonts: FontCache,
+    initial_record_region: Option<SelectionRect>,
+) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([650.0, 585.0])
+            .with_min_inner_size([560.0, 500.0])
+            .with_title("Shutterpane")
+            .with_app_id("shutterpane")
+            .with_icon(app_icon()),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Shutterpane",
+        options,
+        Box::new(move |cc| {
+            configure_theme(&cc.egui_ctx, &fonts);
+            Ok(Box::new(ShutterpaneApp::new_hub(
+                settings,
+                fonts,
+                initial_record_region,
+            )))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
+}
+
+struct CaptureOverlayApp {
+    overlay: OverlayState,
+    fonts: FontCache,
+    settings: AppSettings,
+    outcome_slot: Arc<Mutex<Option<OverlayOutcome>>>,
+    pin_attempts: u8,
+    finished: bool,
+}
+
+impl eframe::App for CaptureOverlayApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.finished {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        if self.pin_attempts < 4 {
+            let (vx, vy, vw, vh) = self.overlay.desktop.bounds();
+            let _ = platform::pin_fullscreen_overlay_window("Shutterpane Capture", vx, vy, vw, vh);
+            self.pin_attempts = self.pin_attempts.saturating_add(1);
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.finished = true;
+            *self.outcome_slot.lock().expect("outcome lock") = Some(OverlayOutcome::Cancel);
+            platform::hide_window_by_title("Shutterpane Capture");
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let mut outcome = OverlayOutcome::None;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                outcome = self.overlay.show_ui(ui, &self.fonts);
+            });
+        if !matches!(outcome, OverlayOutcome::None) {
+            self.overlay.persist_preferences(&mut self.settings);
+            let _ = self.settings.save();
+            *self.outcome_slot.lock().expect("outcome lock") = Some(outcome);
+            self.finished = true;
+            platform::hide_window_by_title("Shutterpane Capture");
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+fn write_capture_result(path: &Path, payload: &CaptureOutcomeFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string(payload)?;
+    std::fs::write(path, body)?;
+    Ok(())
+}
+
+fn run_capture_overlay(
+    mut settings: AppSettings,
+    fonts: FontCache,
+    preselect_primary: bool,
+    record_area: bool,
+    result_file: Option<PathBuf>,
+) -> Result<()> {
+    let desktop = platform::capture_virtual_desktop()
+        .context("Capture virtual desktop before opening overlay")?;
+    let (vx, vy, vw, vh) = desktop.bounds();
+    let scale = platform::system_dpi_scale();
+    let mode = if record_area {
+        OverlayMode::SelectRecordArea
+    } else {
+        OverlayMode::Capture
+    };
+    let mut ov = OverlayState::new(desktop, mode, &settings);
+    if preselect_primary {
+        let (px, py, pw, ph) = platform::primary_screen_rect();
+        ov.selection = Some(
+            SelectionRect {
+                x: px,
+                y: py,
+                width: pw,
+                height: ph,
+            }
+            .clamped(ov.desktop.bounds()),
+        );
+    }
+
+    let outcome_slot = Arc::new(Mutex::new(None));
+    let slot_for_app = Arc::clone(&outcome_slot);
+    let fonts_for_app = fonts.clone();
+    let settings_for_app = settings.clone();
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_resizable(false)
+            .with_position([vx as f32 / scale, vy as f32 / scale])
+            .with_inner_size([vw as f32 / scale, vh as f32 / scale])
+            .with_title("Shutterpane Capture")
+            .with_app_id("shutterpane")
+            .with_icon(app_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Shutterpane Capture",
+        options,
+        Box::new(move |cc| {
+            configure_theme(&cc.egui_ctx, &fonts_for_app);
+            Ok(Box::new(CaptureOverlayApp {
+                overlay: ov,
+                fonts: fonts_for_app,
+                settings: settings_for_app,
+                outcome_slot: slot_for_app,
+                pin_attempts: 0,
+                finished: false,
+            }))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+
+    settings = AppSettings::load();
+    let outcome = outcome_slot
+        .lock()
+        .expect("outcome lock")
+        .take()
+        .unwrap_or(OverlayOutcome::Cancel);
+
+    match outcome {
+        OverlayOutcome::None | OverlayOutcome::Cancel => {
+            if let Some(rf) = &result_file {
+                write_capture_result(rf, &CaptureOutcomeFile::Cancelled)?;
+            }
+            Ok(())
+        }
+        OverlayOutcome::Copy(image) => match copy_image_to_clipboard(&image) {
+            Ok(()) => {
+                if let Some(rf) = &result_file {
+                    let preview = std::env::temp_dir()
+                        .join(format!("shutterpane-preview-{}.png", std::process::id()));
+                    let preview_png = save_image(&image, &preview).ok().map(|()| preview);
+                    write_capture_result(
+                        rf,
+                        &CaptureOutcomeFile::Copied {
+                            width: image.width(),
+                            height: image.height(),
+                            preview_png,
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(rf) = &result_file {
+                    write_capture_result(
+                        rf,
+                        &CaptureOutcomeFile::Error {
+                            message: format!("Clipboard error: {err}"),
+                        },
+                    )?;
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        },
+        OverlayOutcome::QuickSave(image) => {
+            match unique_screenshot_path(&settings.screenshots_dir, "png")
+                .and_then(|path| save_image(&image, &path).map(|()| path))
+            {
+                Ok(path) => {
+                    if let Some(rf) = &result_file {
+                        write_capture_result(
+                            rf,
+                            &CaptureOutcomeFile::Saved {
+                                path,
+                                width: image.width(),
+                                height: image.height(),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Some(rf) = &result_file {
+                        write_capture_result(
+                            rf,
+                            &CaptureOutcomeFile::Error {
+                                message: format!("Save failed: {err}"),
+                            },
+                        )?;
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        OverlayOutcome::SaveDialog(image) => {
+            let initial_dir = settings.screenshots_dir.clone();
+            let default_name = unique_screenshot_path(&initial_dir, "png")
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "Screenshot.png".into());
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Save screenshot")
+                .set_file_name(&default_name)
+                .add_filter("PNG image (lossless)", &["png"])
+                .add_filter("JPEG image", &["jpg", "jpeg"])
+                .add_filter("WebP image", &["webp"]);
+            if initial_dir.is_dir() {
+                dialog = dialog.set_directory(&initial_dir);
+            }
+            match dialog.save_file() {
+                Some(path) => match save_image(&image, &path) {
+                    Ok(()) => {
+                        if let Some(rf) = &result_file {
+                            write_capture_result(
+                                rf,
+                                &CaptureOutcomeFile::Saved {
+                                    path,
+                                    width: image.width(),
+                                    height: image.height(),
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if let Some(rf) = &result_file {
+                            write_capture_result(
+                                rf,
+                                &CaptureOutcomeFile::Error {
+                                    message: format!("Save failed: {err}"),
+                                },
+                            )?;
+                            Ok(())
+                        } else {
+                            Err(err)
+                        }
+                    }
+                },
+                None => {
+                    if let Some(rf) = &result_file {
+                        write_capture_result(rf, &CaptureOutcomeFile::Cancelled)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        OverlayOutcome::Pin(image) => {
+            let temp_png = std::env::temp_dir().join(format!(
+                "shutterpane-pin-{}-{}.png",
+                std::process::id(),
+                Local::now().timestamp_millis()
+            ));
+            let res = save_image(&image, &temp_png).and_then(|()| {
+                let exe = std::env::current_exe().context("Locate Shutterpane executable")?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("--pin")
+                    .arg(&temp_png)
+                    .arg("--temp")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.spawn().context("Launch pinned capture window")?;
+                Ok(())
+            });
+            match res {
+                Ok(()) => {
+                    if let Some(rf) = &result_file {
+                        write_capture_result(
+                            rf,
+                            &CaptureOutcomeFile::Pinned {
+                                width: image.width(),
+                                height: image.height(),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&temp_png);
+                    if let Some(rf) = &result_file {
+                        write_capture_result(
+                            rf,
+                            &CaptureOutcomeFile::Error {
+                                message: format!("Pin failed: {err}"),
+                            },
+                        )?;
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        OverlayOutcome::RecordRegion(sel) => {
+            if let Some(rf) = &result_file {
+                write_capture_result(
+                    rf,
+                    &CaptureOutcomeFile::RecordRegion {
+                        x: sel.x,
+                        y: sel.y,
+                        width: sel.width,
+                        height: sel.height,
+                    },
+                )?;
+                Ok(())
+            } else {
+                run_hub(settings, fonts, Some(sel))
+            }
+        }
+    }
+}
+
+enum PinSaveMsg {
+    Done,
+    Error(String),
+}
+
+struct PinApp {
+    image: RgbaImage,
+    texture: Option<TextureHandle>,
+    zoom: f32,
+    size_dirty: bool,
+    base_size: Vec2,
+    settings: AppSettings,
+    save_rx: Option<mpsc::Receiver<PinSaveMsg>>,
+}
+
+impl PinApp {
+    fn target_size(&self) -> Vec2 {
+        vec2(
+            (self.base_size.x * self.zoom).clamp(120.0, 1400.0),
+            (self.base_size.y * self.zoom).clamp(80.0, 950.0),
+        )
+    }
+}
+
+impl eframe::App for PinApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.save_rx
+            && let Ok(msg) = rx.try_recv()
+        {
+            self.save_rx = None;
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            if let PinSaveMsg::Error(err) = msg {
+                rfd::MessageDialog::new()
+                    .set_title("Shutterpane Pin")
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_description(err)
+                    .show();
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.size_dirty {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.target_size()));
+            self.size_dirty = false;
+        }
+        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 1.0 {
+            let factor = if scroll > 0.0 { 1.1 } else { 0.9 };
+            self.zoom = (self.zoom * factor).clamp(0.25, 4.0);
+            self.size_dirty = true;
+        }
+        let tex = self.texture.get_or_insert_with(|| {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [self.image.width() as usize, self.image.height() as usize],
+                self.image.as_raw(),
+            );
+            ctx.load_texture("shutterpane_pin", img, TextureOptions::LINEAR)
+        });
+        let tex_id = tex.id();
+
+        let mut close_now = false;
+        let mut copy_now = false;
+        let mut save_now = false;
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG).stroke(Stroke::new(1.5, CORAL)))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().image(
+                    tex_id,
+                    rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                let resp = ui.interact(
+                    rect,
+                    ui.scope_id().with("pin_drag"),
+                    Sense::click_and_drag(),
+                );
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if resp.double_clicked() {
+                    close_now = true;
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Copy image").clicked() {
+                        copy_now = true;
+                        ui.close();
+                    }
+                    if ui.button("Save As…").clicked() {
+                        save_now = true;
+                        ui.close();
+                    }
+                    if ui.button("Reset 100%").clicked() {
+                        self.zoom = 1.0;
+                        self.size_dirty = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Close pin").clicked() {
+                        close_now = true;
+                        ui.close();
+                    }
+                });
+                if resp.hovered() {
+                    let close_rect = Rect::from_min_size(
+                        pos2(rect.right() - 26.0, rect.top() + 6.0),
+                        vec2(20.0, 20.0),
+                    );
+                    let close_resp = ui.interact(
+                        close_rect,
+                        ui.scope_id().with("pin_close"),
+                        Sense::click(),
+                    );
+                    ui.painter().rect_filled(
+                        close_rect,
+                        5.0,
+                        Color32::from_rgba_unmultiplied(20, 18, 25, 215),
+                    );
+                    icons::draw(ui.painter(), close_rect.shrink(3.0), Icon::Close, INK);
+                    if close_resp.clicked() {
+                        close_now = true;
+                    }
+                }
+            });
+
+        if copy_now {
+            let _ = copy_image_to_clipboard(&self.image);
+        }
+        if save_now && self.save_rx.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+            let initial_dir = self.settings.screenshots_dir.clone();
+            let default_name = unique_screenshot_path(&initial_dir, "png")
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "Screenshot.png".into());
+            let image = self.image.clone();
+            let (tx, rx) = mpsc::channel();
+            self.save_rx = Some(rx);
+            let repaint_ctx = ctx.clone();
+            thread::spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save pinned screenshot")
+                    .set_file_name(&default_name)
+                    .add_filter("PNG image (lossless)", &["png"])
+                    .add_filter("JPEG image", &["jpg", "jpeg"])
+                    .add_filter("WebP image", &["webp"]);
+                if initial_dir.is_dir() {
+                    dialog = dialog.set_directory(&initial_dir);
+                }
+                let msg = match dialog.save_file() {
+                    Some(path) => match save_image(&image, &path) {
+                        Ok(()) => PinSaveMsg::Done,
+                        Err(err) => PinSaveMsg::Error(format!("Save failed: {err}")),
+                    },
+                    None => PinSaveMsg::Done,
+                };
+                let _ = tx.send(msg);
+                repaint_ctx.request_repaint();
+            });
+        }
+        if close_now {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+fn run_pin_window(
+    settings: AppSettings,
+    fonts: FontCache,
+    image_path: PathBuf,
+    delete_after_load: bool,
+) -> Result<()> {
+    let image = image::open(&image_path)
+        .with_context(|| format!("Load pinned image {}", image_path.display()))?
+        .to_rgba8();
+    if delete_after_load {
+        let _ = std::fs::remove_file(&image_path);
+    }
+    let scale = platform::system_dpi_scale();
+    let w0 = (image.width() as f32 / scale).clamp(160.0, 1100.0);
+    let h0 = (image.height() as f32 / scale).clamp(100.0, 800.0);
+
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("Shutterpane Pin")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_inner_size([w0, h0])
+            .with_app_id("shutterpane")
+            .with_icon(app_icon()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Shutterpane Pin",
+        options,
+        Box::new(move |cc| {
+            configure_theme(&cc.egui_ctx, &fonts);
+            Ok(Box::new(PinApp {
+                image,
+                texture: None,
+                zoom: 1.0,
+                size_dirty: false,
+                base_size: vec2(w0, h0),
+                settings,
+                save_rx: None,
+            }))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
+}
+
+struct HudApp {
+    state: Arc<Mutex<HudState>>,
+    eof: Arc<AtomicBool>,
+    excluded: bool,
+    stop_sent: bool,
+}
+
+impl eframe::App for HudApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.eof.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.eof.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if !self.excluded {
+            self.excluded = platform::exclude_window_from_capture_by_title("Shutterpane HUD");
+        }
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        let snapshot = self.state.lock().expect("hud state lock").clone();
+        let mut stop_clicked = false;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                stop_clicked = draw_recording_hud_pill(ui, &snapshot);
+            });
+        if (stop_clicked || close_req) && !self.stop_sent {
+            self.stop_sent = true;
+            if let Ok(mut st) = self.state.lock() {
+                st.stopping = true;
+            }
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "stop");
+            let _ = out.flush();
+        }
+    }
+}
+
+fn run_hud_window(fonts: FontCache, pos: Option<[f32; 2]>) -> Result<()> {
+    let state = Arc::new(Mutex::new(HudState {
+        audio_label: "Off".into(),
+        ..Default::default()
+    }));
+    let eof = Arc::new(AtomicBool::new(false));
+    let state_clone = Arc::clone(&state);
+    let eof_clone = Arc::clone(&eof);
+
+    let mut vp = ViewportBuilder::default()
+        .with_title("Shutterpane HUD")
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_inner_size([340.0, 48.0])
+        .with_app_id("shutterpane")
+        .with_icon(app_icon());
+    if let Some([x, y]) = pos {
+        vp = vp.with_position([x, y]);
+    }
+    let options = eframe::NativeOptions {
+        viewport: vp,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Shutterpane HUD",
+        options,
+        Box::new(move |cc| {
+            configure_theme(&cc.egui_ctx, &fonts);
+            let ctx = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    match line {
+                        Ok(l) => {
+                            if let Ok(next) = serde_json::from_str::<HudState>(&l) {
+                                *state_clone.lock().expect("hud state lock") = next;
+                                ctx.request_repaint();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                eof_clone.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            });
+            Ok(Box::new(HudApp {
+                state,
+                eof,
+                excluded: false,
+                stop_sent: false,
+            }))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
 }
 
 fn run_render_review(
@@ -225,7 +967,7 @@ fn run_render_review(
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx, &fonts);
-            let mut app = ShutterpaneApp::new_hub(settings, fonts);
+            let mut app = ShutterpaneApp::new_hub(settings, fonts, None);
             app.repo_root = Some(PathBuf::from("."));
             app.review_mode = Some(ReviewCapture {
                 scenario: scenario.clone(),
@@ -237,24 +979,18 @@ fn run_render_review(
                     let desktop = build_synthetic_review_desktop(1240, 740);
                     let mut st = OverlayState::new(desktop, OverlayMode::Capture, &app.settings);
                     st.setup_review_fixture();
-                    app.overlay = Some(st);
+                    app.review_overlay = Some(st);
                 }
                 "recording" => {
                     app.record_source = RecordSource::Area;
                     app.recording = Some(ActiveRecording {
                         session: None,
+                        hud: None,
                         elapsed: 14.2,
                         fragments: 7,
                         phase: "recording".into(),
                         source_label: "Area 960 × 540".into(),
                         audio_label: "Off".into(),
-                        region: Some(SelectionRect {
-                            x: 160,
-                            y: 100,
-                            width: 960,
-                            height: 540,
-                        }),
-                        hud_excluded: true,
                         stopping: false,
                     });
                     app.status = StatusBanner {
@@ -265,13 +1001,12 @@ fn run_render_review(
                 "hud" => {
                     app.recording = Some(ActiveRecording {
                         session: None,
+                        hud: None,
                         elapsed: 14.2,
                         fragments: 7,
                         phase: "recording".into(),
                         source_label: "Area 960 × 540".into(),
                         audio_label: "Mic".into(),
-                        region: None,
-                        hud_excluded: true,
                         stopping: false,
                     });
                 }
@@ -332,24 +1067,100 @@ fn configure_theme(ctx: &egui::Context, fonts: &FontCache) {
     ctx.set_global_style(style);
 }
 
+fn run_capture_child(seq: u64, preselect_primary: bool, record_area: bool) -> BackgroundResult {
+    let temp_dir = std::env::temp_dir();
+    let result_path = temp_dir.join(format!(
+        "shutterpane-capture-{}-{seq}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&result_path);
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            return BackgroundResult::CaptureCompleted {
+                outcome: CaptureOutcomeFile::Error {
+                    message: format!("Locate Shutterpane executable: {err}"),
+                },
+                image: None,
+            };
+        }
+    };
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--capture").arg("--result-file").arg(&result_path);
+    if preselect_primary {
+        cmd.arg("--full");
+    }
+    if record_area {
+        cmd.arg("--record-area");
+    }
+
+    let status = match cmd.status() {
+        Ok(st) => st,
+        Err(err) => {
+            let _ = std::fs::remove_file(&result_path);
+            return BackgroundResult::CaptureCompleted {
+                outcome: CaptureOutcomeFile::Error {
+                    message: format!("Launch capture overlay: {err}"),
+                },
+                image: None,
+            };
+        }
+    };
+
+    let raw = std::fs::read_to_string(&result_path).ok();
+    let _ = std::fs::remove_file(&result_path);
+
+    let outcome = match raw {
+        Some(text) => match serde_json::from_str::<CaptureOutcomeFile>(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => CaptureOutcomeFile::Error {
+                message: format!("Invalid capture outcome: {err}"),
+            },
+        },
+        None => {
+            if status.success() {
+                CaptureOutcomeFile::Cancelled
+            } else {
+                CaptureOutcomeFile::Error {
+                    message: format!("Capture overlay exited with code {:?}", status.code()),
+                }
+            }
+        }
+    };
+
+    let image = match &outcome {
+        CaptureOutcomeFile::Copied {
+            preview_png: Some(p),
+            ..
+        } => {
+            let loaded = image::open(p).ok().map(|i| i.to_rgba8());
+            let _ = std::fs::remove_file(p);
+            loaded
+        }
+        CaptureOutcomeFile::Saved { path, .. } => image::open(path).ok().map(|i| i.to_rgba8()),
+        _ => None,
+    };
+
+    BackgroundResult::CaptureCompleted { outcome, image }
+}
+
 struct ShutterpaneApp {
     settings: AppSettings,
     fonts: FontCache,
     repo_root: Option<PathBuf>,
-    capture_quick_mode: bool,
     root_hidden: bool,
-    root_scaled_applied: bool,
-    overlay: Option<OverlayState>,
-    overlay_viewport_sized: bool,
-    pending_capture: Option<PendingCapture>,
+    capture_in_flight: bool,
+    capture_seq: u64,
+    pending_initial_region: Option<SelectionRect>,
+    review_overlay: Option<OverlayState>,
     record_source: RecordSource,
     window_titles: Vec<String>,
     selected_window: String,
     recording: Option<ActiveRecording>,
     status: StatusBanner,
     recent: Vec<RecentItem>,
-    pins: Vec<PinnedCapture>,
-    next_pin_id: u64,
     bg_rx: Option<mpsc::Receiver<BackgroundResult>>,
     bg_busy: bool,
     pending_close: bool,
@@ -357,7 +1168,11 @@ struct ShutterpaneApp {
 }
 
 impl ShutterpaneApp {
-    fn new_hub(settings: AppSettings, fonts: FontCache) -> Self {
+    fn new_hub(
+        settings: AppSettings,
+        fonts: FontCache,
+        initial_record_region: Option<SelectionRect>,
+    ) -> Self {
         let repo_root = resolve_repo_root();
         let window_titles = platform::visible_window_titles();
         let selected_window = window_titles.first().cloned().unwrap_or_default();
@@ -376,20 +1191,17 @@ impl ShutterpaneApp {
             settings,
             fonts,
             repo_root,
-            capture_quick_mode: false,
             root_hidden: false,
-            root_scaled_applied: true,
-            overlay: None,
-            overlay_viewport_sized: false,
-            pending_capture: None,
+            capture_in_flight: false,
+            capture_seq: 0,
+            pending_initial_region: initial_record_region,
+            review_overlay: None,
             record_source: RecordSource::Area,
             window_titles,
             selected_window,
             recording: None,
             status,
             recent: Vec::new(),
-            pins: Vec::new(),
-            next_pin_id: 1,
             bg_rx: None,
             bg_busy: false,
             pending_close: false,
@@ -397,35 +1209,49 @@ impl ShutterpaneApp {
         }
     }
 
-    fn new_capture_quick(desktop: platform::CapturedDesktop, settings: AppSettings, fonts: FontCache) -> Self {
-        let mut app = Self::new_hub(settings, fonts);
-        app.capture_quick_mode = true;
-        app.root_scaled_applied = false;
-        app.overlay = Some(OverlayState::new(desktop, OverlayMode::Capture, &app.settings));
-        app
+    fn hide_hub(&mut self, ctx: &egui::Context) {
+        if !self.root_hidden {
+            self.root_hidden = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
     }
 
-    fn set_root_hidden(&mut self, ctx: &egui::Context, hidden: bool) {
-        if self.root_hidden == hidden {
-            return;
-        }
-        self.root_hidden = hidden;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(!hidden));
-        if hidden {
-            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-        } else {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        }
+    fn show_hub(&mut self, ctx: &egui::Context) {
+        self.root_hidden = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        let _ = platform::show_window_by_title("Shutterpane");
+        ctx.request_repaint();
     }
 
     fn trigger_capture(&mut self, ctx: &egui::Context, mode: OverlayMode, preselect_primary: bool) {
+        if self.bg_busy || self.capture_in_flight || self.recording.is_some() {
+            return;
+        }
         let delay = self.settings.capture_delay_secs as u64;
-        self.pending_capture = Some(PendingCapture {
-            due: Instant::now() + Duration::from_millis(260 + delay * 1000),
-            mode,
-            preselect_primary,
+        self.capture_seq = self.capture_seq.saturating_add(1);
+        let seq = self.capture_seq;
+        let record_area = mode == OverlayMode::SelectRecordArea;
+        let (tx, rx) = mpsc::channel();
+        self.bg_rx = Some(rx);
+        self.bg_busy = true;
+        self.capture_in_flight = true;
+        self.hide_hub(ctx);
+
+        let repaint_ctx = ctx.clone();
+        thread::spawn(move || {
+            let hide_deadline = Instant::now() + Duration::from_millis(600);
+            while platform::is_window_visible_by_title("Shutterpane")
+                && Instant::now() < hide_deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(180 + delay * 1000));
+
+            let msg = run_capture_child(seq, preselect_primary, record_area);
+            let _ = tx.send(msg);
+            repaint_ctx.request_repaint();
         });
-        self.set_root_hidden(ctx, true);
         ctx.request_repaint();
     }
 
@@ -443,49 +1269,85 @@ impl ShutterpaneApp {
         self.bg_rx = None;
         for msg in messages {
             match msg {
-                BackgroundResult::SavedImage {
-                    path,
-                    image,
-                    from_capture_quick,
-                } => {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Screenshot.png")
-                        .to_string();
-                    self.status = StatusBanner {
-                        level: StatusLevel::Success,
-                        text: format!("Saved {name}"),
-                    };
-                    self.push_recent(RecentItem {
-                        path: Some(path),
-                        label: name,
-                        detail: format!("{} × {} px", image.width(), image.height()),
-                        kind: RecentKind::Image,
-                        image: Some(image),
-                    });
-                    if from_capture_quick && self.pins.is_empty() && self.recording.is_none() {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                BackgroundResult::CaptureCompleted { outcome, image } => {
+                    self.capture_in_flight = false;
+                    self.settings = AppSettings::load();
+                    match outcome {
+                        CaptureOutcomeFile::Cancelled => {
+                            self.show_hub(ctx);
+                        }
+                        CaptureOutcomeFile::Copied { width, height, .. } => {
+                            self.status = StatusBanner {
+                                level: StatusLevel::Success,
+                                text: format!("Copied {width} × {height} px to clipboard"),
+                            };
+                            self.push_recent(RecentItem {
+                                path: None,
+                                label: "Clipboard screenshot".into(),
+                                detail: format!("{width} × {height} px"),
+                                kind: RecentKind::Image,
+                                image,
+                            });
+                            self.show_hub(ctx);
+                        }
+                        CaptureOutcomeFile::Saved {
+                            path,
+                            width,
+                            height,
+                        } => {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Screenshot.png")
+                                .to_string();
+                            self.status = StatusBanner {
+                                level: StatusLevel::Success,
+                                text: format!("Saved {name}"),
+                            };
+                            self.push_recent(RecentItem {
+                                path: Some(path),
+                                label: name,
+                                detail: format!("{width} × {height} px"),
+                                kind: RecentKind::Image,
+                                image,
+                            });
+                            self.show_hub(ctx);
+                        }
+                        CaptureOutcomeFile::Pinned { width, height } => {
+                            self.status = StatusBanner {
+                                level: StatusLevel::Success,
+                                text: format!("Pinned {width} × {height} px capture on screen"),
+                            };
+                            self.show_hub(ctx);
+                        }
+                        CaptureOutcomeFile::RecordRegion {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => {
+                            self.start_recording_request(
+                                ctx,
+                                "desktop",
+                                None,
+                                Some(SelectionRect {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                }),
+                            );
+                        }
+                        CaptureOutcomeFile::Error { message } => {
+                            self.status = StatusBanner {
+                                level: StatusLevel::Error,
+                                text: message,
+                            };
+                            self.show_hub(ctx);
+                        }
                     }
                 }
-                BackgroundResult::SaveCancelled { from_capture_quick } => {
-                    if from_capture_quick && self.pins.is_empty() && self.recording.is_none() {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                }
-                BackgroundResult::SaveError {
-                    error,
-                    from_capture_quick,
-                } => {
-                    self.status = StatusBanner {
-                        level: StatusLevel::Error,
-                        text: error,
-                    };
-                    if from_capture_quick {
-                        self.capture_quick_mode = false;
-                        self.set_root_hidden(ctx, false);
-                    }
-                }
+                BackgroundResult::SaveCancelled => {}
                 BackgroundResult::FolderScreenshots(dir) => {
                     self.settings.screenshots_dir = dir;
                     let _ = self.settings.save();
@@ -526,6 +1388,13 @@ impl ShutterpaneApp {
         let Some(rec) = &mut self.recording else {
             return;
         };
+        let mut hud_stop = false;
+        if let Some(hud) = &rec.hud {
+            while hud.stop_rx.try_recv().is_ok() {
+                hud_stop = true;
+            }
+        }
+
         let mut drained = Vec::new();
         if let Some(session) = &rec.session {
             while let Ok(ev) = session.events.try_recv() {
@@ -534,6 +1403,7 @@ impl ShutterpaneApp {
         }
         let mut clear_recording = false;
         let mut recent_item = None;
+        let mut hud_dirty = false;
         for ev in drained {
             match ev {
                 RecorderEvent::Started { .. } => {
@@ -542,6 +1412,7 @@ impl ShutterpaneApp {
                         level: StatusLevel::Recording,
                         text: format!("Recording {} · 0 segments", rec.source_label),
                     };
+                    hud_dirty = true;
                 }
                 RecorderEvent::Progress {
                     elapsed,
@@ -558,6 +1429,7 @@ impl ShutterpaneApp {
                         level: StatusLevel::Recording,
                         text: format!("Recording · {} written {noun}", completed_fragments),
                     };
+                    hud_dirty = true;
                 }
                 RecorderEvent::State(state) => {
                     rec.phase = state.clone();
@@ -570,6 +1442,7 @@ impl ShutterpaneApp {
                         level: StatusLevel::Working,
                         text: label.into(),
                     };
+                    hud_dirty = true;
                 }
                 RecorderEvent::Saved { file, warning } => {
                     if let Some(mut s) = rec.session.take() {
@@ -620,6 +1493,9 @@ impl ShutterpaneApp {
                 }
             }
         }
+        if hud_dirty {
+            rec.push_hud();
+        }
         if let Some(item) = recent_item {
             self.push_recent(item);
         }
@@ -629,12 +1505,13 @@ impl ShutterpaneApp {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
-            if self.capture_quick_mode && self.pins.is_empty() && self.overlay.is_none() && !self.bg_busy {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if !self.capture_quick_mode && self.overlay.is_none() && self.pending_capture.is_none() {
-                self.set_root_hidden(ctx, false);
+            if !self.capture_in_flight {
+                self.show_hub(ctx);
             }
-        } else if self.recording.is_some() {
+        } else {
+            if hud_stop {
+                self.stop_active_recording();
+            }
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -642,162 +1519,6 @@ impl ShutterpaneApp {
     fn push_recent(&mut self, item: RecentItem) {
         self.recent.insert(0, item);
         self.recent.truncate(5);
-    }
-
-    fn handle_overlay_outcome(&mut self, ctx: &egui::Context, outcome: OverlayOutcome) {
-        if let Some(ov) = &self.overlay {
-            ov.persist_preferences(&mut self.settings);
-            let _ = self.settings.save();
-        }
-        match outcome {
-            OverlayOutcome::None => {}
-            OverlayOutcome::Cancel => {
-                self.overlay = None;
-                self.overlay_viewport_sized = false;
-                if self.capture_quick_mode && self.pins.is_empty() && self.recording.is_none() && !self.bg_busy {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                } else if !self.capture_quick_mode {
-                    self.set_root_hidden(ctx, false);
-                }
-            }
-            OverlayOutcome::Copy(image) => {
-                self.overlay = None;
-                self.overlay_viewport_sized = false;
-                match copy_image_to_clipboard(&image) {
-                    Ok(()) => {
-                        self.status = StatusBanner {
-                            level: StatusLevel::Success,
-                            text: format!("Copied {} × {} px to clipboard", image.width(), image.height()),
-                        };
-                        self.push_recent(RecentItem {
-                            path: None,
-                            label: "Clipboard screenshot".into(),
-                            detail: format!("{} × {} px", image.width(), image.height()),
-                            kind: RecentKind::Image,
-                            image: Some(image),
-                        });
-                    }
-                    Err(err) => {
-                        self.status = StatusBanner {
-                            level: StatusLevel::Error,
-                            text: format!("Clipboard error: {err}"),
-                        };
-                    }
-                }
-                if self.capture_quick_mode && self.pins.is_empty() && self.recording.is_none() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                } else if !self.capture_quick_mode {
-                    self.set_root_hidden(ctx, false);
-                }
-            }
-            OverlayOutcome::QuickSave(image) => {
-                self.overlay = None;
-                self.overlay_viewport_sized = false;
-                match unique_screenshot_path(&self.settings.screenshots_dir, "png")
-                    .and_then(|path| save_image(&image, &path).map(|()| path))
-                {
-                    Ok(path) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Screenshot.png")
-                            .to_string();
-                        self.status = StatusBanner {
-                            level: StatusLevel::Success,
-                            text: format!("Saved {name}"),
-                        };
-                        self.push_recent(RecentItem {
-                            path: Some(path),
-                            label: name,
-                            detail: format!("{} × {} px", image.width(), image.height()),
-                            kind: RecentKind::Image,
-                            image: Some(image),
-                        });
-                    }
-                    Err(err) => {
-                        self.status = StatusBanner {
-                            level: StatusLevel::Error,
-                            text: format!("Save failed: {err}"),
-                        };
-                    }
-                }
-                if self.capture_quick_mode && self.pins.is_empty() && self.recording.is_none() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                } else if !self.capture_quick_mode {
-                    self.set_root_hidden(ctx, false);
-                }
-            }
-            OverlayOutcome::SaveDialog(image) => {
-                self.overlay = None;
-                self.overlay_viewport_sized = false;
-                if self.capture_quick_mode {
-                    self.set_root_hidden(ctx, true);
-                } else {
-                    self.set_root_hidden(ctx, false);
-                }
-                let initial_dir = self.settings.screenshots_dir.clone();
-                let default_name = unique_screenshot_path(&initial_dir, "png")
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .unwrap_or_else(|| "Screenshot.png".into());
-                let from_quick = self.capture_quick_mode;
-                let (tx, rx) = mpsc::channel();
-                self.bg_rx = Some(rx);
-                self.bg_busy = true;
-                let repaint_ctx = ctx.clone();
-                thread::spawn(move || {
-                    let chosen = rfd::FileDialog::new()
-                        .set_title("Save screenshot")
-                        .set_directory(&initial_dir)
-                        .set_file_name(&default_name)
-                        .add_filter("PNG image (lossless)", &["png"])
-                        .add_filter("JPEG image", &["jpg", "jpeg"])
-                        .add_filter("WebP image", &["webp"])
-                        .save_file();
-                    let msg = match chosen {
-                        Some(path) => match save_image(&image, &path) {
-                            Ok(()) => BackgroundResult::SavedImage {
-                                path,
-                                image,
-                                from_capture_quick: from_quick,
-                            },
-                            Err(err) => BackgroundResult::SaveError {
-                                error: format!("Save failed: {err}"),
-                                from_capture_quick: from_quick,
-                            },
-                        },
-                        None => BackgroundResult::SaveCancelled {
-                            from_capture_quick: from_quick,
-                        },
-                    };
-                    let _ = tx.send(msg);
-                    repaint_ctx.request_repaint();
-                });
-            }
-            OverlayOutcome::Pin(image) => {
-                self.overlay = None;
-                self.overlay_viewport_sized = false;
-                let id = self.next_pin_id;
-                self.next_pin_id += 1;
-                self.pins.push(PinnedCapture {
-                    id,
-                    image,
-                    texture: None,
-                    zoom: 1.0,
-                    size_dirty: true,
-                });
-                if self.capture_quick_mode {
-                    self.set_root_hidden(ctx, true);
-                } else {
-                    self.set_root_hidden(ctx, false);
-                }
-            }
-            OverlayOutcome::RecordRegion(region) => {
-                self.overlay = None;
-                self.overlay_viewport_sized = false;
-                self.start_recording_request(ctx, "desktop", None, Some(region));
-            }
-        }
     }
 
     fn start_recording_request(
@@ -815,7 +1536,7 @@ impl ShutterpaneApp {
                 level: StatusLevel::Error,
                 text: "Recording requires the Screen Tools Python checkout (screen_tools.py).".into(),
             };
-            self.set_root_hidden(ctx, false);
+            self.show_hub(ctx);
             return;
         };
         let output = match unique_recording_path(&self.settings.recordings_dir) {
@@ -825,7 +1546,7 @@ impl ShutterpaneApp {
                     level: StatusLevel::Error,
                     text: err.to_string(),
                 };
-                self.set_root_hidden(ctx, false);
+                self.show_hub(ctx);
                 return;
             }
         };
@@ -844,11 +1565,9 @@ impl ShutterpaneApp {
             .to_string();
 
         if source == "desktop" && region.is_none() {
-            self.set_root_hidden(ctx, true);
-        } else if self.capture_quick_mode {
-            self.set_root_hidden(ctx, true);
+            self.hide_hub(ctx);
         } else {
-            self.set_root_hidden(ctx, false);
+            self.show_hub(ctx);
         }
 
         let req = RecordStartRequest {
@@ -862,17 +1581,21 @@ impl ShutterpaneApp {
         };
         match RecordingSession::start(&req) {
             Ok(session) => {
-                self.recording = Some(ActiveRecording {
+                let mut rec = ActiveRecording {
                     session: Some(session),
+                    hud: None,
                     elapsed: 0.0,
                     fragments: 0,
                     phase: "preparing".into(),
                     source_label: source_label.clone(),
                     audio_label,
-                    region,
-                    hud_excluded: false,
                     stopping: false,
-                });
+                };
+                let hud_pos = recording_hud_position(region);
+                if let Ok(hud) = HudProcess::spawn(hud_pos, &rec.hud_state()) {
+                    rec.hud = Some(hud);
+                }
+                self.recording = Some(rec);
                 self.status = StatusBanner {
                     level: StatusLevel::Working,
                     text: format!("Starting {source_label}…"),
@@ -884,31 +1607,30 @@ impl ShutterpaneApp {
                     level: StatusLevel::Error,
                     text: format!("Could not start recording: {err}"),
                 };
-                if !self.capture_quick_mode {
-                    self.set_root_hidden(ctx, false);
-                }
+                self.show_hub(ctx);
             }
         }
     }
 
     fn stop_active_recording(&mut self) {
-        if let Some(rec) = &mut self.recording {
-            if !rec.stopping {
-                rec.stopping = true;
-                rec.phase = "finalizing".into();
-                if let Some(session) = &mut rec.session {
-                    session.stop();
-                }
-                self.status = StatusBanner {
-                    level: StatusLevel::Working,
-                    text: "Finalizing recording…".into(),
-                };
+        if let Some(rec) = &mut self.recording
+            && !rec.stopping
+        {
+            rec.stopping = true;
+            rec.phase = "finalizing".into();
+            if let Some(session) = &mut rec.session {
+                session.stop();
             }
+            rec.push_hud();
+            self.status = StatusBanner {
+                level: StatusLevel::Working,
+                text: "Finalizing recording…".into(),
+            };
         }
     }
 
     fn browse_folder(&mut self, ctx: &egui::Context, for_recordings: bool) {
-        if self.bg_busy {
+        if self.bg_busy || self.capture_in_flight {
             return;
         }
         let current = if for_recordings {
@@ -921,31 +1643,29 @@ impl ShutterpaneApp {
         self.bg_busy = true;
         let repaint = ctx.clone();
         thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .set_directory(&current)
-                .set_title(if for_recordings {
-                    "Choose recordings folder"
-                } else {
-                    "Choose screenshots folder"
-                })
-                .pick_folder();
-            if let Some(dir) = picked {
+            let mut dialog = rfd::FileDialog::new().set_title(if for_recordings {
+                "Choose recordings folder"
+            } else {
+                "Choose screenshots folder"
+            });
+            if current.is_dir() {
+                dialog = dialog.set_directory(&current);
+            }
+            if let Some(dir) = dialog.pick_folder() {
                 let _ = tx.send(if for_recordings {
                     BackgroundResult::FolderRecordings(dir)
                 } else {
                     BackgroundResult::FolderScreenshots(dir)
                 });
             } else {
-                let _ = tx.send(BackgroundResult::SaveCancelled {
-                    from_capture_quick: false,
-                });
+                let _ = tx.send(BackgroundResult::SaveCancelled);
             }
             repaint.request_repaint();
         });
     }
 
     fn start_recovery(&mut self, ctx: &egui::Context) {
-        if self.bg_busy || self.recording.is_some() {
+        if self.bg_busy || self.capture_in_flight || self.recording.is_some() {
             return;
         }
         let Some(repo_root) = self.repo_root.clone() else {
@@ -971,15 +1691,14 @@ impl ShutterpaneApp {
         };
         let repaint = ctx.clone();
         thread::spawn(move || {
-            let Some(manifest) = rfd::FileDialog::new()
+            let mut manifest_dialog = rfd::FileDialog::new()
                 .set_title("Choose retained capture.json")
-                .set_directory(&start_dir)
-                .add_filter("Capture session", &["json"])
-                .pick_file()
-            else {
-                let _ = tx.send(BackgroundResult::SaveCancelled {
-                    from_capture_quick: false,
-                });
+                .add_filter("Capture session", &["json"]);
+            if start_dir.is_dir() {
+                manifest_dialog = manifest_dialog.set_directory(&start_dir);
+            }
+            let Some(manifest) = manifest_dialog.pick_file() else {
+                let _ = tx.send(BackgroundResult::SaveCancelled);
                 repaint.request_repaint();
                 return;
             };
@@ -988,16 +1707,15 @@ impl ShutterpaneApp {
                 repaint.request_repaint();
                 return;
             };
-            let Some(output_mp4) = rfd::FileDialog::new()
+            let mut out_dialog = rfd::FileDialog::new()
                 .set_title("Save recovered recording")
-                .set_directory(&rec_dir)
                 .set_file_name("recovered-recording.mp4")
-                .add_filter("MP4 video", &["mp4"])
-                .save_file()
-            else {
-                let _ = tx.send(BackgroundResult::SaveCancelled {
-                    from_capture_quick: false,
-                });
+                .add_filter("MP4 video", &["mp4"]);
+            if rec_dir.is_dir() {
+                out_dialog = out_dialog.set_directory(&rec_dir);
+            }
+            let Some(output_mp4) = out_dialog.save_file() else {
+                let _ = tx.send(BackgroundResult::SaveCancelled);
                 repaint.request_repaint();
                 return;
             };
@@ -1005,217 +1723,6 @@ impl ShutterpaneApp {
             let _ = tx.send(BackgroundResult::Recovered(res));
             repaint.request_repaint();
         });
-    }
-
-    fn show_child_viewports(&mut self, ctx: &egui::Context) {
-        // 1. Secondary Overlay viewport when triggered from the Hub.
-        if !self.capture_quick_mode && self.overlay.is_some() {
-            let (vx, vy, vw, vh) = self
-                .overlay
-                .as_ref()
-                .map(|o| o.desktop.bounds())
-                .unwrap_or_else(platform::virtual_screen_rect);
-            let ppp = ctx.pixels_per_point().max(1.0);
-            let builder = ViewportBuilder::default()
-                .with_title("Shutterpane Capture")
-                .with_decorations(false)
-                .with_always_on_top()
-                .with_position([vx as f32 / ppp, vy as f32 / ppp])
-                .with_inner_size([vw as f32 / ppp, vh as f32 / ppp]);
-            let mut outcome = OverlayOutcome::None;
-            let fonts = self.fonts.clone();
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("shutterpane_capture_overlay"),
-                builder,
-                |ui, _class| {
-                    let child_ctx = ui.ctx().clone();
-                    if !self.overlay_viewport_sized {
-                        let c_ppp = child_ctx.pixels_per_point().max(1.0);
-                        child_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                            vx as f32 / c_ppp,
-                            vy as f32 / c_ppp,
-                        )));
-                        child_ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                            vw as f32 / c_ppp,
-                            vh as f32 / c_ppp,
-                        )));
-                        child_ctx.send_viewport_cmd(ViewportCommand::Focus);
-                        self.overlay_viewport_sized = true;
-                    }
-                    if child_ctx.input(|i| i.viewport().close_requested()) {
-                        outcome = OverlayOutcome::Cancel;
-                        return;
-                    }
-                    egui::CentralPanel::default()
-                        .frame(Frame::NONE)
-                        .show(ui, |ui| {
-                            if let Some(ov) = &mut self.overlay {
-                                outcome = ov.show_ui(ui, &fonts);
-                            }
-                        });
-                },
-            );
-            if !matches!(outcome, OverlayOutcome::None) {
-                self.handle_overlay_outcome(ctx, outcome);
-            }
-        }
-
-        // 2. Floating Recording HUD viewport while recording.
-        if self.recording.is_some() && self.review_mode.is_none() {
-            let (hud_x, hud_y) = recording_hud_position(
-                ctx,
-                self.recording.as_ref().and_then(|r| r.region),
-            );
-            let hud_title = "Shutterpane HUD";
-            let builder = ViewportBuilder::default()
-                .with_title(hud_title)
-                .with_decorations(false)
-                .with_always_on_top()
-                .with_resizable(false)
-                .with_taskbar(false)
-                .with_position([hud_x, hud_y])
-                .with_inner_size([340.0, 48.0]);
-            let mut stop_clicked = false;
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("shutterpane_recording_hud"),
-                builder,
-                |ui, _class| {
-                    let child_ctx = ui.ctx().clone();
-                    if let Some(rec) = &mut self.recording
-                        && !rec.hud_excluded
-                    {
-                        rec.hud_excluded = platform::exclude_window_from_capture_by_title(hud_title);
-                    }
-                    if child_ctx.input(|i| i.viewport().close_requested()) {
-                        stop_clicked = true;
-                    }
-                    egui::CentralPanel::default()
-                        .frame(Frame::NONE)
-                        .show(ui, |ui| {
-                            if let Some(rec) = &self.recording {
-                                if draw_recording_hud_pill(ui, rec) {
-                                    stop_clicked = true;
-                                }
-                            }
-                        });
-                },
-            );
-            if stop_clicked {
-                self.stop_active_recording();
-            }
-        }
-
-        // 3. Pinned floating screenshot viewports.
-        let mut close_ids = Vec::new();
-        let mut copy_idx: Option<usize> = None;
-        let mut save_idx: Option<usize> = None;
-        let ppp = ctx.pixels_per_point().max(1.0);
-        for (idx, pin) in self.pins.iter_mut().enumerate() {
-            let w0 = (pin.image.width() as f32 / ppp).clamp(160.0, 1100.0);
-            let h0 = (pin.image.height() as f32 / ppp).clamp(100.0, 800.0);
-            let target_size = vec2((w0 * pin.zoom).clamp(120.0, 1400.0), (h0 * pin.zoom).clamp(80.0, 950.0));
-            let builder = ViewportBuilder::default()
-                .with_title(format!("Shutterpane Pin {}", pin.id))
-                .with_decorations(false)
-                .with_always_on_top()
-                .with_inner_size(target_size);
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of(("shutterpane_pin", pin.id)),
-                builder,
-                |ui, _class| {
-                    let child_ctx = ui.ctx().clone();
-                    if pin.size_dirty {
-                        child_ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
-                        pin.size_dirty = false;
-                    }
-                    if child_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
-                        close_ids.push(pin.id);
-                        return;
-                    }
-                    let scroll = child_ctx.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 1.0 {
-                        let factor = if scroll > 0.0 { 1.1 } else { 0.9 };
-                        pin.zoom = (pin.zoom * factor).clamp(0.25, 4.0);
-                        pin.size_dirty = true;
-                    }
-                    let tex = pin.texture.get_or_insert_with(|| {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [pin.image.width() as usize, pin.image.height() as usize],
-                            pin.image.as_raw(),
-                        );
-                        child_ctx.load_texture(format!("pin_{}", pin.id), img, TextureOptions::LINEAR)
-                    });
-                    egui::CentralPanel::default()
-                        .frame(Frame::new().fill(BG).stroke(Stroke::new(1.5, CORAL)))
-                        .show(ui, |ui| {
-                            let rect = ui.max_rect();
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            let resp = ui.interact(rect, ui.scope_id().with("pin_drag"), Sense::click_and_drag());
-                            if resp.drag_started_by(egui::PointerButton::Primary) {
-                                child_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                            }
-                            if resp.double_clicked() {
-                                close_ids.push(pin.id);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Copy image").clicked() {
-                                    copy_idx = Some(idx);
-                                    ui.close();
-                                }
-                                if ui.button("Save As…").clicked() {
-                                    save_idx = Some(idx);
-                                    ui.close();
-                                }
-                                if ui.button("Reset 100%").clicked() {
-                                    pin.zoom = 1.0;
-                                    pin.size_dirty = true;
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Close pin").clicked() {
-                                    close_ids.push(pin.id);
-                                    ui.close();
-                                }
-                            });
-                            if resp.hovered() {
-                                let close_rect = Rect::from_min_size(pos2(rect.right() - 26.0, rect.top() + 6.0), vec2(20.0, 20.0));
-                                let close_resp = ui.interact(close_rect, ui.scope_id().with("pin_close"), Sense::click());
-                                ui.painter().rect_filled(
-                                    close_rect,
-                                    5.0,
-                                    Color32::from_rgba_unmultiplied(20, 18, 25, 215),
-                                );
-                                icons::draw(ui.painter(), close_rect.shrink(3.0), Icon::Close, INK);
-                                if close_resp.clicked() {
-                                    close_ids.push(pin.id);
-                                }
-                            }
-                        });
-                },
-            );
-        }
-        if let Some(i) = copy_idx
-            && let Some(pin) = self.pins.get(i)
-        {
-            let _ = copy_image_to_clipboard(&pin.image);
-        }
-        if let Some(i) = save_idx
-            && let Some(pin) = self.pins.get(i)
-        {
-            let img = pin.image.clone();
-            self.handle_overlay_outcome(ctx, OverlayOutcome::SaveDialog(img));
-        }
-        if !close_ids.is_empty() {
-            self.pins.retain(|p| !close_ids.contains(&p.id));
-            if self.capture_quick_mode && self.pins.is_empty() && self.recording.is_none() && self.overlay.is_none() && !self.bg_busy {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-        }
     }
 
     fn show_hub_ui(&mut self, ui: &mut egui::Ui) {
@@ -1235,7 +1742,11 @@ impl ShutterpaneApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             for &secs in DELAY_CHOICES.iter().rev() {
-                                let label = if secs == 0 { "Now".into() } else { format!("{secs}s") };
+                                let label = if secs == 0 {
+                                    "Now".into()
+                                } else {
+                                    format!("{secs}s")
+                                };
                                 let selected = self.settings.capture_delay_secs == secs;
                                 if pill_toggle(ui, &label, selected).clicked() {
                                     self.settings.capture_delay_secs = secs;
@@ -1298,12 +1809,21 @@ impl ShutterpaneApp {
                                         (RecordSource::Desktop, "Full Screen"),
                                         (RecordSource::Area, "Area"),
                                     ] {
-                                        if pill_toggle(ui, label, self.record_source == src).clicked() {
+                                        if pill_toggle(ui, label, self.record_source == src).clicked()
+                                        {
                                             self.record_source = src;
                                             if src == RecordSource::Window {
-                                                self.window_titles = platform::visible_window_titles();
-                                                if !self.window_titles.contains(&self.selected_window) {
-                                                    self.selected_window = self.window_titles.first().cloned().unwrap_or_default();
+                                                self.window_titles =
+                                                    platform::visible_window_titles();
+                                                if !self
+                                                    .window_titles
+                                                    .contains(&self.selected_window)
+                                                {
+                                                    self.selected_window = self
+                                                        .window_titles
+                                                        .first()
+                                                        .cloned()
+                                                        .unwrap_or_default();
                                                 }
                                             }
                                         }
@@ -1330,16 +1850,29 @@ impl ShutterpaneApp {
                                         ))
                                         .show_ui(ui, |ui| {
                                             for title in &self.window_titles {
-                                                ui.selectable_value(&mut self.selected_window, title.clone(), title);
+                                                ui.selectable_value(
+                                                    &mut self.selected_window,
+                                                    title.clone(),
+                                                    title,
+                                                );
                                             }
                                         });
-                                    let (rr, rresp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
-                                    ui.painter().rect_filled(rr, 6.0, if rresp.hovered() { CTRL_HOVER } else { CTRL });
+                                    let (rr, rresp) =
+                                        ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        6.0,
+                                        if rresp.hovered() { CTRL_HOVER } else { CTRL },
+                                    );
                                     icons::draw(ui.painter(), rr.shrink(5.0), Icon::Refresh, INK);
                                     if rresp.on_hover_text("Refresh visible windows").clicked() {
                                         self.window_titles = platform::visible_window_titles();
                                         if !self.window_titles.contains(&self.selected_window) {
-                                            self.selected_window = self.window_titles.first().cloned().unwrap_or_default();
+                                            self.selected_window = self
+                                                .window_titles
+                                                .first()
+                                                .cloned()
+                                                .unwrap_or_default();
                                         }
                                     }
                                 });
@@ -1351,7 +1884,13 @@ impl ShutterpaneApp {
                             ui.add_enabled_ui(!is_recording, |ui| {
                                 ui.label(RichText::new("FPS").size(12.5).color(MUTED));
                                 for &fps in FPS_CHOICES {
-                                    if pill_toggle(ui, &fps.to_string(), self.settings.fps == fps).clicked() {
+                                    if pill_toggle(
+                                        ui,
+                                        &fps.to_string(),
+                                        self.settings.fps == fps,
+                                    )
+                                    .clicked()
+                                    {
                                         self.settings.fps = fps;
                                         let _ = self.settings.save();
                                     }
@@ -1368,7 +1907,14 @@ impl ShutterpaneApp {
                                     .selected_text(current_audio)
                                     .show_ui(ui, |ui| {
                                         for &(key, label) in AUDIO_MODES {
-                                            if ui.selectable_value(&mut self.settings.audio, key.to_string(), label).changed() {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.audio,
+                                                    key.to_string(),
+                                                    label,
+                                                )
+                                                .changed()
+                                            {
                                                 let _ = self.settings.save();
                                             }
                                         }
@@ -1392,7 +1938,9 @@ impl ShutterpaneApp {
                             .inner_margin(Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let d = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover()).0;
+                                    let d = ui
+                                        .allocate_exact_size(vec2(10.0, 10.0), Sense::hover())
+                                        .0;
                                     ui.painter().circle_filled(d.center(), 4.2, dot_color);
                                     ui.label(
                                         RichText::new(truncate_label(&self.status.text, 56))
@@ -1409,7 +1957,10 @@ impl ShutterpaneApp {
                                             );
                                         });
                                     } else {
-                                        ui.allocate_space(vec2(ui.available_width().max(0.0), 0.0));
+                                        ui.allocate_space(vec2(
+                                            ui.available_width().max(0.0),
+                                            0.0,
+                                        ));
                                     }
                                 });
                             });
@@ -1422,7 +1973,9 @@ impl ShutterpaneApp {
                             } else {
                                 "Record"
                             };
-                            let can_start = self.recording.is_none() && self.repo_root.is_some();
+                            let can_start = self.recording.is_none()
+                                && self.repo_root.is_some()
+                                && !self.capture_in_flight;
                             if ui
                                 .add_enabled(
                                     can_start,
@@ -1434,7 +1987,11 @@ impl ShutterpaneApp {
                             {
                                 match self.record_source {
                                     RecordSource::Area => {
-                                        self.trigger_capture(&ctx, OverlayMode::SelectRecordArea, false);
+                                        self.trigger_capture(
+                                            &ctx,
+                                            OverlayMode::SelectRecordArea,
+                                            false,
+                                        );
                                     }
                                     RecordSource::Desktop => {
                                         self.start_recording_request(&ctx, "desktop", None, None);
@@ -1447,7 +2004,12 @@ impl ShutterpaneApp {
                                                 text: "Choose a visible window first.".into(),
                                             };
                                         } else {
-                                            self.start_recording_request(&ctx, "window", Some(title), None);
+                                            self.start_recording_request(
+                                                &ctx,
+                                                "window",
+                                                Some(title),
+                                                None,
+                                            );
                                         }
                                     }
                                 }
@@ -1466,7 +2028,10 @@ impl ShutterpaneApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add_enabled(
-                                        self.recording.is_none() && !self.bg_busy && self.repo_root.is_some(),
+                                        self.recording.is_none()
+                                            && !self.bg_busy
+                                            && !self.capture_in_flight
+                                            && self.repo_root.is_some(),
                                         egui::Button::new("Recover…").min_size(vec2(92.0, 32.0)),
                                     )
                                     .on_hover_text("Recover an interrupted recording session")
@@ -1520,7 +2085,12 @@ impl ShutterpaneApp {
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Session Captures").size(12.5).strong().color(INK));
+                            ui.label(
+                                RichText::new("Session Captures")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(INK),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new("Ctrl+C copy · Ctrl+S save · Ctrl+R record area")
@@ -1543,7 +2113,8 @@ impl ShutterpaneApp {
                             let mut reveal_path: Option<PathBuf> = None;
                             for item in self.recent.iter().take(3) {
                                 ui.horizontal(|ui| {
-                                    let icon_r = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover()).0;
+                                    let icon_r =
+                                        ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover()).0;
                                     icons::draw(
                                         ui.painter(),
                                         icon_r,
@@ -1564,10 +2135,10 @@ impl ShutterpaneApp {
                                                 open_path = Some(p.clone());
                                             }
                                         }
-                                        if let Some(img) = &item.image {
-                                            if ui.small_button("Copy").clicked() {
-                                                copy_item = Some(img.clone());
-                                            }
+                                        if let Some(img) = &item.image
+                                            && ui.small_button("Copy").clicked()
+                                        {
+                                            copy_item = Some(img.clone());
                                         }
                                     });
                                 });
@@ -1595,42 +2166,15 @@ impl eframe::App for ShutterpaneApp {
             return;
         }
 
+        if let Some(region) = self.pending_initial_region.take() {
+            self.start_recording_request(ctx, "desktop", None, Some(region));
+        }
+
         self.poll_background(ctx);
         self.poll_recording(ctx);
 
-        if let Some(pending) = &self.pending_capture {
-            if Instant::now() >= pending.due {
-                let p = self.pending_capture.take().expect("checked");
-                match platform::capture_virtual_desktop() {
-                    Ok(desktop) => {
-                        let mut ov = OverlayState::new(desktop, p.mode, &self.settings);
-                        if p.preselect_primary {
-                            let (px, py, pw, ph) = platform::primary_screen_rect();
-                            ov.selection = Some(
-                                SelectionRect {
-                                    x: px,
-                                    y: py,
-                                    width: pw,
-                                    height: ph,
-                                }
-                                .clamped(ov.desktop.bounds()),
-                            );
-                        }
-                        self.overlay = Some(ov);
-                        self.overlay_viewport_sized = false;
-                        ctx.request_repaint();
-                    }
-                    Err(err) => {
-                        self.status = StatusBanner {
-                            level: StatusLevel::Error,
-                            text: format!("Capture failed: {err}"),
-                        };
-                        self.set_root_hidden(ctx, false);
-                    }
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(30));
-            }
+        if self.capture_in_flight || (self.root_hidden && self.recording.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
 
@@ -1639,7 +2183,6 @@ impl eframe::App for ShutterpaneApp {
 
         // Intercept Hub window close while a live recording is running so FFmpeg/WASAPI always finalize safely.
         if self.review_mode.is_none()
-            && !self.capture_quick_mode
             && ctx.input(|i| i.viewport().close_requested())
             && self.recording.as_ref().is_some_and(|r| r.session.is_some())
         {
@@ -1654,7 +2197,7 @@ impl eframe::App for ShutterpaneApp {
                     egui::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ui, |ui| {
-                            if let Some(ov) = &mut self.overlay {
+                            if let Some(ov) = &mut self.review_overlay {
                                 let _ = ov.show_ui(ui, &self.fonts);
                             }
                         });
@@ -1663,9 +2206,17 @@ impl eframe::App for ShutterpaneApp {
                     egui::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ui, |ui| {
-                            if let Some(rec) = &self.recording {
-                                let _ = draw_recording_hud_pill(ui, rec);
-                            }
+                            let state = self
+                                .recording
+                                .as_ref()
+                                .map(ActiveRecording::hud_state)
+                                .unwrap_or(HudState {
+                                    elapsed: 14.2,
+                                    fragments: 7,
+                                    audio_label: "Mic".into(),
+                                    stopping: false,
+                                });
+                            let _ = draw_recording_hud_pill(ui, &state);
                         });
                 }
                 _ => {
@@ -1678,8 +2229,8 @@ impl eframe::App for ShutterpaneApp {
                     && let Some(output) = review.output.take()
                 {
                     let close_ctx = ctx.clone();
-                    ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
-                        move |image| {
+                    ctx.send_viewport_cmd(ViewportCommand::Screenshot(
+                        egui::ScreenshotCallback::new(move |image| {
                             let pixels: Vec<u8> =
                                 image.pixels.iter().flat_map(|c| c.to_array()).collect();
                             let [w, h] = image.size;
@@ -1691,52 +2242,13 @@ impl eframe::App for ShutterpaneApp {
                                 image::ColorType::Rgba8,
                             );
                             close_ctx.send_viewport_cmd(ViewportCommand::Close);
-                        },
-                    )));
+                        }),
+                    ));
                 }
                 if review.frames >= 100 {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
-            return;
-        }
-
-        if self.capture_quick_mode {
-            if !self.root_scaled_applied
-                && let Some(ov) = &self.overlay
-            {
-                let (vx, vy, vw, vh) = ov.desktop.bounds();
-                let ppp = ctx.pixels_per_point().max(1.0);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                    vx as f32 / ppp,
-                    vy as f32 / ppp,
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                    vw as f32 / ppp,
-                    vh as f32 / ppp,
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                self.root_scaled_applied = true;
-            }
-            if self.overlay.is_some() {
-                let mut outcome = OverlayOutcome::None;
-                let fonts = self.fonts.clone();
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |ui| {
-                        if let Some(ov) = &mut self.overlay {
-                            outcome = ov.show_ui(ui, &fonts);
-                        }
-                    });
-                if !matches!(outcome, OverlayOutcome::None) {
-                    self.handle_overlay_outcome(&ctx, outcome);
-                }
-            } else {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ui, |_ui| {});
-            }
-            self.show_child_viewports(&ctx);
             return;
         }
 
@@ -1747,11 +2259,10 @@ impl eframe::App for ShutterpaneApp {
                 .frame(Frame::NONE)
                 .show(ui, |_ui| {});
         }
-        self.show_child_viewports(&ctx);
     }
 }
 
-fn draw_recording_hud_pill(ui: &mut egui::Ui, rec: &ActiveRecording) -> bool {
+fn draw_recording_hud_pill(ui: &mut egui::Ui, hud: &HudState) -> bool {
     let mut stop_clicked = false;
     let rect = ui.max_rect();
     Frame::new()
@@ -1773,23 +2284,23 @@ fn draw_recording_hud_pill(ui: &mut egui::Ui, rec: &ActiveRecording) -> bool {
                 ui.painter().circle_filled(
                     dot.center(),
                     5.0,
-                    if rec.stopping { AMBER } else { CRIMSON },
+                    if hud.stopping { AMBER } else { CRIMSON },
                 );
                 ui.label(
-                    RichText::new(format_elapsed(rec.elapsed))
+                    RichText::new(format_elapsed(hud.elapsed))
                         .font(FontId::monospace(14.0))
                         .strong()
                         .color(INK),
                 );
                 ui.label(
-                    RichText::new(format!("{} seg · {}", rec.fragments, rec.audio_label))
+                    RichText::new(format!("{} seg · {}", hud.fragments, hud.audio_label))
                         .size(12.0)
                         .color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            !rec.stopping,
+                            !hud.stopping,
                             egui::Button::new(RichText::new("Stop").color(INK).strong())
                                 .fill(CRIMSON)
                                 .min_size(vec2(64.0, 26.0)),
@@ -1804,20 +2315,20 @@ fn draw_recording_hud_pill(ui: &mut egui::Ui, rec: &ActiveRecording) -> bool {
     stop_clicked
 }
 
-fn recording_hud_position(ctx: &egui::Context, region: Option<SelectionRect>) -> (f32, f32) {
-    let ppp = ctx.pixels_per_point().max(1.0);
+fn recording_hud_position(region: Option<SelectionRect>) -> (f32, f32) {
+    let scale = platform::system_dpi_scale().max(1.0);
     let (px, py, pw, ph) = platform::primary_screen_rect();
-    let p_right = (px + pw as i32) as f32 / ppp;
-    let p_bottom = (py + ph as i32) as f32 / ppp;
+    let p_right = (px + pw as i32) as f32 / scale;
+    let p_bottom = (py + ph as i32) as f32 / scale;
     let Some(r) = region else {
-        return ((p_right - 360.0).max(16.0), (py as f32 / ppp) + 20.0);
+        return ((p_right - 360.0).max(16.0), (py as f32 / scale) + 20.0);
     };
-    let rx = r.x as f32 / ppp;
-    let ry = r.y as f32 / ppp;
-    let rb = r.bottom() as f32 / ppp;
+    let rx = r.x as f32 / scale;
+    let ry = r.y as f32 / scale;
+    let rb = r.bottom() as f32 / scale;
     let y = if rb + 62.0 <= p_bottom {
         rb + 10.0
-    } else if ry - 60.0 >= (py as f32 / ppp) {
+    } else if ry - 60.0 >= (py as f32 / scale) {
         ry - 58.0
     } else {
         (ry + 10.0).max(8.0)
@@ -1861,9 +2372,7 @@ fn hero_button(
     } else {
         CARD
     };
-    let border = if primary {
-        CORAL
-    } else if resp.hovered() {
+    let border = if primary || resp.hovered() {
         CORAL
     } else {
         BORDER
@@ -1879,7 +2388,8 @@ fn hero_button(
     ui.painter()
         .rect_stroke(rect, 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
 
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(22.0, 22.0));
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(22.0, 22.0));
     icons::draw(ui.painter(), icon_rect, icon, fg);
     ui.painter().text(
         pos2(rect.left() + 48.0, rect.center().y - 8.0),

@@ -104,6 +104,7 @@ pub struct OverlayState {
     action_rect: Option<Rect>,
     popover_rect: Option<Rect>,
     size_pill_rect: Option<Rect>,
+    last_action_w: f32,
 }
 
 impl OverlayState {
@@ -127,6 +128,7 @@ impl OverlayState {
             action_rect: None,
             popover_rect: None,
             size_pill_rect: None,
+            last_action_w: 396.0,
         }
     }
 
@@ -337,7 +339,10 @@ impl OverlayState {
                 self.doc.redo();
                 return;
             }
-            if cmd && i.key_pressed(Key::C) && !typing_text {
+            let copy_shortcut = !typing_text
+                && (i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                    || (cmd && i.key_pressed(Key::C)));
+            if copy_shortcut {
                 match self.export_selection(fonts) {
                     Ok(img) => shortcut_action = Some(OverlayOutcome::Copy(img)),
                     Err(err) => self.error_banner = Some(err.to_string()),
@@ -525,10 +530,13 @@ impl OverlayState {
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(badge_text)
-                                    .font(FontId::monospace(12.0))
-                                    .color(Color32::from_rgb(245, 241, 236)),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(badge_text)
+                                        .font(FontId::monospace(12.0))
+                                        .color(Color32::from_rgb(245, 241, 236)),
+                                )
+                                .extend(),
                             );
                         });
                 });
@@ -541,8 +549,17 @@ impl OverlayState {
                 } else {
                     outcome = self.show_record_area_chrome(&ctx, screen, sel_ui);
                 }
+            } else {
+                self.rail_rect = None;
+                self.action_rect = None;
+                self.popover_rect = None;
+                self.size_pill_rect = None;
             }
         } else {
+            self.rail_rect = None;
+            self.action_rect = None;
+            self.popover_rect = None;
+            self.size_pill_rect = None;
             painter.rect_filled(screen, 0.0, veil);
             let hint = match self.mode {
                 OverlayMode::Capture => {
@@ -971,7 +988,7 @@ impl OverlayState {
         }
 
         // Horizontal bottom action bar.
-        let bar_w = self.action_rect.map(|r| r.width()).unwrap_or(396.0);
+        let bar_w = self.action_rect.map(|r| r.width()).unwrap_or(self.last_action_w);
         let bar_h = 40.0;
         let bar_x = (sel_ui.right() - bar_w).clamp(screen.left() + 8.0, (screen.right() - bar_w - 8.0).max(screen.left() + 8.0));
         let bar_y = if sel_ui.bottom() + bar_h + 14.0 <= screen.bottom() {
@@ -1030,6 +1047,7 @@ impl OverlayState {
                     });
             });
         self.action_rect = Some(bar_resp.response.rect);
+        self.last_action_w = bar_resp.response.rect.width();
         outcome
     }
 
@@ -1076,6 +1094,7 @@ impl OverlayState {
                     });
             });
         self.action_rect = Some(bar_resp.response.rect);
+        self.last_action_w = bar_resp.response.rect.width();
         outcome
     }
 

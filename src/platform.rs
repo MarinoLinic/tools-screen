@@ -55,13 +55,19 @@ mod imp {
         },
         System::Threading::GetCurrentProcessId,
         UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+                SetProcessDpiAwarenessContext,
+            },
             Shell::ShellExecuteW,
             WindowsAndMessaging::{
                 EnumWindows, FindWindowW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW,
-                GetWindowThreadProcessId, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-                SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                SetProcessDPIAware, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+                GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
+                SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+                SetProcessDPIAware, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+                WDA_EXCLUDEFROMCAPTURE,
             },
         },
     };
@@ -111,6 +117,16 @@ mod imp {
             if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
                 SetProcessDPIAware();
             }
+        }
+    }
+
+    pub fn system_dpi_scale() -> f32 {
+        enable_dpi_awareness();
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi == 0 {
+            1.0
+        } else {
+            (dpi as f32 / 96.0).max(1.0)
         }
     }
 
@@ -265,6 +281,69 @@ mod imp {
         }
     }
 
+    pub fn pin_fullscreen_overlay_window(title: &str, x: i32, y: i32, w: u32, h: u32) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            let ok = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w as i32,
+                h as i32,
+                SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            ) != 0;
+            SetForegroundWindow(hwnd);
+            ok
+        }
+    }
+
+    pub fn hide_window_by_title(title: &str) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            ShowWindow(hwnd, SW_HIDE);
+            true
+        }
+    }
+
+    pub fn show_window_by_title(title: &str) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            true
+        }
+    }
+
+    pub fn is_window_visible_by_title(title: &str) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
+            !hwnd.is_null() && IsWindowVisible(hwnd) != 0
+        }
+    }
+
     pub fn open_path(path: &Path) -> Result<()> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let code = unsafe {
@@ -299,6 +378,10 @@ mod imp {
 
     pub fn enable_dpi_awareness() {}
 
+    pub fn system_dpi_scale() -> f32 {
+        1.0
+    }
+
     pub fn virtual_screen_rect() -> (i32, i32, u32, u32) {
         (0, 0, 1920, 1080)
     }
@@ -316,6 +399,22 @@ mod imp {
     }
 
     pub fn exclude_window_from_capture_by_title(_title: &str) -> bool {
+        false
+    }
+
+    pub fn pin_fullscreen_overlay_window(_title: &str, _x: i32, _y: i32, _w: u32, _h: u32) -> bool {
+        true
+    }
+
+    pub fn hide_window_by_title(_title: &str) -> bool {
+        false
+    }
+
+    pub fn show_window_by_title(_title: &str) -> bool {
+        false
+    }
+
+    pub fn is_window_visible_by_title(_title: &str) -> bool {
         false
     }
 
@@ -338,6 +437,8 @@ mod imp {
 }
 
 pub use imp::{
-    capture_virtual_desktop, enable_dpi_awareness, exclude_window_from_capture_by_title, open_path,
-    primary_screen_rect, reveal_in_explorer, virtual_screen_rect, visible_window_titles,
+    capture_virtual_desktop, enable_dpi_awareness, exclude_window_from_capture_by_title,
+    hide_window_by_title, is_window_visible_by_title, open_path, pin_fullscreen_overlay_window,
+    primary_screen_rect, reveal_in_explorer, show_window_by_title, system_dpi_scale,
+    virtual_screen_rect, visible_window_titles,
 };
