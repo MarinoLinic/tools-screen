@@ -366,6 +366,80 @@ fn write_capture_result(path: &Path, payload: &CaptureOutcomeFile) -> Result<()>
     Ok(())
 }
 
+fn apply_preselect_primary(ov: &mut OverlayState) {
+    let (px, py, pw, ph) = platform::primary_screen_rect();
+    ov.selection = Some(
+        SelectionRect {
+            x: px,
+            y: py,
+            width: pw,
+            height: ph,
+        }
+        .clamped(ov.desktop.bounds()),
+    );
+}
+
+fn resolve_capture_outcome(
+    outcome: OverlayOutcome,
+    settings: &AppSettings,
+    write_preview: bool,
+) -> std::result::Result<CaptureOutcomeFile, (&'static str, anyhow::Error)> {
+    match outcome {
+        OverlayOutcome::None | OverlayOutcome::Cancel => Ok(CaptureOutcomeFile::Cancelled),
+        OverlayOutcome::Copy(image) => {
+            copy_image_to_clipboard(&image).map_err(|err| ("Clipboard error", err))?;
+            let preview_png = write_preview
+                .then(|| {
+                    let preview = std::env::temp_dir()
+                        .join(format!("shutterpane-preview-{}.png", std::process::id()));
+                    save_image(&image, &preview).ok().map(|()| preview)
+                })
+                .flatten();
+            Ok(CaptureOutcomeFile::Copied {
+                width: image.width(),
+                height: image.height(),
+                preview_png,
+            })
+        }
+        OverlayOutcome::QuickSave(image) => {
+            let path = unique_screenshot_path(&settings.screenshots_dir, "png")
+                .and_then(|path| save_image(&image, &path).map(|()| path))
+                .map_err(|err| ("Save failed", err))?;
+            Ok(CaptureOutcomeFile::Saved {
+                path,
+                width: image.width(),
+                height: image.height(),
+            })
+        }
+        OverlayOutcome::SaveDialog(image) => {
+            match build_save_dialog(&settings.screenshots_dir).save_file() {
+                Some(path) => {
+                    save_image(&image, &path).map_err(|err| ("Save failed", err))?;
+                    Ok(CaptureOutcomeFile::Saved {
+                        path,
+                        width: image.width(),
+                        height: image.height(),
+                    })
+                }
+                None => Ok(CaptureOutcomeFile::Cancelled),
+            }
+        }
+        OverlayOutcome::Pin(image) => {
+            spawn_pin_window(&image).map_err(|err| ("Pin failed", err))?;
+            Ok(CaptureOutcomeFile::Pinned {
+                width: image.width(),
+                height: image.height(),
+            })
+        }
+        OverlayOutcome::RecordRegion(sel) => Ok(CaptureOutcomeFile::RecordRegion {
+            x: sel.x,
+            y: sel.y,
+            width: sel.width,
+            height: sel.height,
+        }),
+    }
+}
+
 fn run_capture_overlay(
     mut settings: AppSettings,
     fonts: FontCache,
@@ -384,16 +458,7 @@ fn run_capture_overlay(
     };
     let mut ov = OverlayState::new(desktop, mode, &settings);
     if preselect_primary {
-        let (px, py, pw, ph) = platform::primary_screen_rect();
-        ov.selection = Some(
-            SelectionRect {
-                x: px,
-                y: py,
-                width: pw,
-                height: ph,
-            }
-            .clamped(ov.desktop.bounds()),
-        );
+        apply_preselect_primary(&mut ov);
     }
 
     let outcome_slot = Arc::new(Mutex::new(None));
@@ -438,153 +503,29 @@ fn run_capture_overlay(
         .take()
         .unwrap_or(OverlayOutcome::Cancel);
 
-    match outcome {
-        OverlayOutcome::None | OverlayOutcome::Cancel => {
+    if let OverlayOutcome::RecordRegion(sel) = outcome
+        && result_file.is_none()
+    {
+        return spawn_region_recording(sel);
+    }
+    match resolve_capture_outcome(outcome, &settings, result_file.is_some()) {
+        Ok(payload) => {
             if let Some(rf) = &result_file {
-                write_capture_result(rf, &CaptureOutcomeFile::Cancelled)?;
+                write_capture_result(rf, &payload)?;
             }
             Ok(())
         }
-        OverlayOutcome::Copy(image) => match copy_image_to_clipboard(&image) {
-            Ok(()) => {
-                if let Some(rf) = &result_file {
-                    let preview = std::env::temp_dir()
-                        .join(format!("shutterpane-preview-{}.png", std::process::id()));
-                    let preview_png = save_image(&image, &preview).ok().map(|()| preview);
-                    write_capture_result(
-                        rf,
-                        &CaptureOutcomeFile::Copied {
-                            width: image.width(),
-                            height: image.height(),
-                            preview_png,
-                        },
-                    )?;
-                }
-                Ok(())
-            }
-            Err(err) => {
-                if let Some(rf) = &result_file {
-                    write_capture_result(
-                        rf,
-                        &CaptureOutcomeFile::Error {
-                            message: format!("Clipboard error: {err}"),
-                        },
-                    )?;
-                    Ok(())
-                } else {
-                    Err(err)
-                }
-            }
-        },
-        OverlayOutcome::QuickSave(image) => {
-            match unique_screenshot_path(&settings.screenshots_dir, "png")
-                .and_then(|path| save_image(&image, &path).map(|()| path))
-            {
-                Ok(path) => {
-                    if let Some(rf) = &result_file {
-                        write_capture_result(
-                            rf,
-                            &CaptureOutcomeFile::Saved {
-                                path,
-                                width: image.width(),
-                                height: image.height(),
-                            },
-                        )?;
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    if let Some(rf) = &result_file {
-                        write_capture_result(
-                            rf,
-                            &CaptureOutcomeFile::Error {
-                                message: format!("Save failed: {err}"),
-                            },
-                        )?;
-                        Ok(())
-                    } else {
-                        Err(err)
-                    }
-                }
-            }
-        }
-        OverlayOutcome::SaveDialog(image) => match build_save_dialog(&settings.screenshots_dir).save_file() {
-                Some(path) => match save_image(&image, &path) {
-                    Ok(()) => {
-                        if let Some(rf) = &result_file {
-                            write_capture_result(
-                                rf,
-                                &CaptureOutcomeFile::Saved {
-                                    path,
-                                    width: image.width(),
-                                    height: image.height(),
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    }
-                    Err(err) => {
-                        if let Some(rf) = &result_file {
-                            write_capture_result(
-                                rf,
-                                &CaptureOutcomeFile::Error {
-                                    message: format!("Save failed: {err}"),
-                                },
-                            )?;
-                            Ok(())
-                        } else {
-                            Err(err)
-                        }
-                    }
-                },
-                None => {
-                    if let Some(rf) = &result_file {
-                        write_capture_result(rf, &CaptureOutcomeFile::Cancelled)?;
-                    }
-                    Ok(())
-                }
-            },
-        OverlayOutcome::Pin(image) => match spawn_pin_window(&image) {
-                Ok(()) => {
-                    if let Some(rf) = &result_file {
-                        write_capture_result(
-                            rf,
-                            &CaptureOutcomeFile::Pinned {
-                                width: image.width(),
-                                height: image.height(),
-                            },
-                        )?;
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    if let Some(rf) = &result_file {
-                        write_capture_result(
-                            rf,
-                            &CaptureOutcomeFile::Error {
-                                message: format!("Pin failed: {err}"),
-                            },
-                        )?;
-                        Ok(())
-                    } else {
-                        Err(err)
-                    }
-                }
-            },
-        OverlayOutcome::RecordRegion(sel) => {
+        Err((prefix, err)) => {
             if let Some(rf) = &result_file {
                 write_capture_result(
                     rf,
-                    &CaptureOutcomeFile::RecordRegion {
-                        x: sel.x,
-                        y: sel.y,
-                        width: sel.width,
-                        height: sel.height,
+                    &CaptureOutcomeFile::Error {
+                        message: format!("{prefix}: {err}"),
                     },
                 )?;
                 Ok(())
             } else {
-                spawn_region_recording(sel)
+                Err(err)
             }
         }
     }
@@ -752,16 +693,7 @@ impl eframe::App for TrayOverlayApp {
                     };
                     let mut ov = OverlayState::new(req.desktop, mode, &self.settings);
                     if req.preselect_primary {
-                        let (px, py, pw, ph) = platform::primary_screen_rect();
-                        ov.selection = Some(
-                            SelectionRect {
-                                x: px,
-                                y: py,
-                                width: pw,
-                                height: ph,
-                            }
-                            .clamped(ov.desktop.bounds()),
-                        );
+                        apply_preselect_primary(&mut ov);
                     }
                     if let Some(mut old) = self.overlay.take()
                         && let Some(tex) = old.take_texture()
@@ -1020,24 +952,12 @@ impl eframe::App for PinApp {
         if save_now && self.save_rx.is_none() {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
             let initial_dir = self.settings.screenshots_dir.clone();
-            let default_name = unique_screenshot_path(&initial_dir, "png")
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "Screenshot.png".into());
             let image = self.image.clone();
             let (tx, rx) = mpsc::channel();
             self.save_rx = Some(rx);
             let repaint_ctx = ctx.clone();
             thread::spawn(move || {
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title("Save pinned screenshot")
-                    .set_file_name(&default_name)
-                    .add_filter("PNG image (lossless)", &["png"])
-                    .add_filter("JPEG image", &["jpg", "jpeg"])
-                    .add_filter("WebP image", &["webp"]);
-                if initial_dir.is_dir() {
-                    dialog = dialog.set_directory(&initial_dir);
-                }
+                let dialog = build_save_dialog(&initial_dir).set_title("Save pinned screenshot");
                 let msg = match dialog.save_file() {
                     Some(path) => match save_image(&image, &path) {
                         Ok(()) => PinSaveMsg::Done,

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -15,8 +14,6 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 from recording_audio import AudioCapture, AUDIO_CHOICES
 from recording_recovery import SessionLock, save_session, inspect_fragments, finalize_session
 
@@ -532,356 +529,6 @@ def run_chat_preview(args: argparse.Namespace) -> int:
         return 1
 
 
-def finish_recording(recorder):
-    path, details = recorder.stop()
-    if path and not details:
-        try:
-            probe(path)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            details = str(error)
-    return path, details
-
-
-def configure_desktop(root):
-    root.configure(background="#121922")
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    bg, plate, edge = "#121922", "#1a2532", "#35455a"
-    ink, muted = "#f0f4fa", "#b4c2d4"
-    style.configure(".", font=("Segoe UI", 10), background=bg, foreground=ink)
-    style.configure("TFrame", background=bg)
-    style.configure("TLabel", background=bg, foreground=ink)
-    style.configure("Hint.TLabel", foreground=muted)
-    style.configure("Surface.TFrame", background=plate)
-    style.configure("Surface.TLabel", background=plate, foreground=ink)
-    style.configure("Time.TLabel", background=plate, foreground=muted, font=("Consolas", 10))
-    style.configure("TEntry", fieldbackground=plate, foreground=ink, bordercolor=edge, padding=5)
-    style.configure("TCombobox", fieldbackground=plate, arrowcolor=ink, bordercolor=edge, padding=5)
-    style.map("TCombobox", fieldbackground=[("readonly", plate), ("disabled", bg)],
-              foreground=[("disabled", muted), ("readonly", ink)])
-    style.configure("TButton", background=plate, foreground=ink, bordercolor=edge, padding=(10, 6))
-    style.map("TButton", background=[("disabled", bg), ("active", edge), ("focus", edge)],
-              foreground=[("disabled", muted)])
-    style.configure("Record.TButton", background="#71d8ce", foreground="#0b2829", padding=(13, 6))
-    style.map("Record.TButton", background=[("disabled", plate), ("active", "#94eadf")],
-              foreground=[("disabled", muted)])
-
-
-class ScreenToolsWindow:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.recorder = Recorder()
-        self.recordings_dir = DEFAULT_RECORDINGS
-        self.started_at: float | None = None
-        self.latest_recording: Path | None = None
-        self.hide_for_screen_capture = False
-        self.finish_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-finish")
-        self.finish_job = None
-        self.timer_id = None
-        self.close_when_finished = False
-        self.recovering = False
-
-        configure_desktop(root)
-        root.title("Screen Tools")
-        if os.name == "nt":
-            root.iconbitmap(default=str(APP_DIR / "screen-tools.ico"))
-        root.geometry("650x480")
-        root.minsize(600, 460)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-
-        panel = ttk.Frame(root, padding=18)
-        panel.pack(fill="both", expand=True)
-        panel.columnconfigure(1, weight=1)
-
-        ttk.Label(panel, text="Screen Tools", font=("Segoe UI", 18, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w"
-        )
-        ttk.Label(
-            panel,
-            text="Choose what to capture and whether to include audio.",
-            style="Hint.TLabel", wraplength=590,
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 16))
-
-        ttk.Label(panel, text="Capture").grid(row=2, column=0, sticky="w", pady=5)
-        self.mode = tk.StringVar(value="Primary screen")
-        self.mode_box = ttk.Combobox(
-            panel, textvariable=self.mode, values=("Window", "Primary screen"),
-            state="readonly", width=20
-        )
-        self.mode_box.grid(row=2, column=1, sticky="w", pady=5)
-        self.mode_box.bind("<<ComboboxSelected>>", self.on_mode_changed)
-        self.mode_box.configure(cursor="hand2")
-
-        ttk.Label(panel, text="Window").grid(row=3, column=0, sticky="w", pady=5)
-        self.title = tk.StringVar()
-        self.title_box = ttk.Combobox(panel, textvariable=self.title, state="readonly")
-        self.title_box.grid(row=3, column=1, sticky="ew", pady=5)
-        self.refresh_button = ttk.Button(panel, text="Refresh", command=self.refresh_titles, cursor="hand2")
-        self.refresh_button.grid(row=3, column=2, sticky="e", padx=(8, 0), pady=5)
-
-        ttk.Label(panel, text="Save folder").grid(row=4, column=0, sticky="w", pady=5)
-        self.folder = tk.StringVar(value=str(self.recordings_dir))
-        self.folder_entry = ttk.Entry(panel, textvariable=self.folder)
-        self.folder_entry.grid(row=4, column=1, sticky="ew", pady=5)
-        self.browse_button = ttk.Button(panel, text="Browse...", command=self.browse_folder, cursor="hand2")
-        self.browse_button.grid(row=4, column=2, sticky="e", padx=(8, 0), pady=5)
-
-        ttk.Label(panel, text="File name").grid(row=5, column=0, sticky="w", pady=5)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.filename = tk.StringVar(value=f"screen-recording-{stamp}.mp4")
-        self.filename_entry = ttk.Entry(panel, textvariable=self.filename)
-        self.filename_entry.grid(row=5, column=1, sticky="ew", pady=5)
-        self.fps = tk.StringVar(value="30 fps")
-        self.fps_box = ttk.Combobox(
-            panel, textvariable=self.fps, values=("15 fps", "24 fps", "30 fps", "60 fps"),
-            state="readonly", width=10
-        )
-        self.fps_box.grid(row=5, column=2, sticky="e", padx=(8, 0), pady=5)
-
-        ttk.Label(panel, text="Audio").grid(row=6, column=0, sticky="w", pady=5)
-        self.audio = tk.StringVar(value="Off")
-        self.audio_box = ttk.Combobox(panel, textvariable=self.audio,
-            values=("Off", "Microphone", "Laptop audio", "Microphone + laptop audio"), state="readonly", width=30)
-        self.audio_box.grid(row=6, column=1, columnspan=2, sticky="w", pady=5)
-        ttk.Separator(panel).grid(row=7, column=0, columnspan=3, sticky="ew", pady=(16, 12))
-
-        feedback = ttk.Frame(panel, style="Surface.TFrame", padding=(12, 9))
-        feedback.grid(row=8, column=0, columnspan=3, rowspan=2, sticky="ew")
-        self.status = tk.StringVar(value="Ready")
-        ttk.Label(feedback, textvariable=self.status, style="Surface.TLabel", font=("Segoe UI", 10, "bold")).pack(side="left")
-        self.elapsed = tk.StringVar(value="")
-        ttk.Label(feedback, textvariable=self.elapsed, style="Time.TLabel", width=16, anchor="e").pack(side="right")
-
-        controls = ttk.Frame(panel)
-        controls.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(18, 6))
-        self.record_button = ttk.Button(controls, text="Record", command=self.start_recording, style="Record.TButton")
-        self.record_button.pack(side="left")
-        self.stop_button = ttk.Button(controls, text="Stop", command=self.stop_recording, state="disabled")
-        self.stop_button.pack(side="left", padx=(8, 0))
-        self.show_button = ttk.Button(controls, text="Show latest", command=self.show_latest, state="disabled")
-        self.show_button.pack(side="left", padx=(20, 0))
-        self.recover_button = ttk.Button(controls, text="Recover…", command=self.recover_recording)
-        self.recover_button.pack(side="left", padx=(8, 0))
-        self.folder_button = ttk.Button(controls, text="Open folder", command=self.open_folder)
-        self.folder_button.pack(side="right")
-
-        self.on_mode_changed()
-
-    def refresh_titles(self) -> None:
-        titles = visible_window_titles()
-        self.title_box["values"] = titles
-        if self.title.get() not in titles:
-            self.title.set(next((item for item in titles if "Brave" in item or "Chrome" in item), titles[0] if titles else ""))
-        if not titles and self.mode.get() == "Window":
-            self.status.set("No visible application windows were found.")
-
-    def on_mode_changed(self, _event: object = None) -> None:
-        is_window = self.mode.get() == "Window"
-        self.title_box.configure(state="readonly" if is_window else "disabled")
-        self.refresh_button.configure(state="normal" if is_window else "disabled")
-        if is_window:
-            self.refresh_titles()
-
-    def browse_folder(self) -> None:
-        selected = filedialog.askdirectory(initialdir=self.folder.get() or str(APP_DIR))
-        if selected:
-            self.folder.set(selected)
-
-    def current_output(self) -> Path:
-        filename = self.filename.get().strip()
-        if not filename:
-            raise ValueError("Enter a file name.")
-        name = Path(filename).name
-        if Path(name).suffix.lower() != ".mp4":
-            name += ".mp4"
-        return Path(self.folder.get()).expanduser() / name
-
-    def start_recording(self) -> None:
-        if self.recorder.process is not None or self.finish_job:
-            return
-        hide_for_screen_capture = self.mode.get() == "Primary screen"
-        try:
-            output = self.current_output()
-            if self.mode.get() == "Window":
-                title = self.title.get().strip()
-                if not title:
-                    raise ValueError("Choose a visible window or switch to Primary screen.")
-                if title not in visible_window_titles():
-                    raise ValueError("That window is no longer visible. Click Refresh and choose it again.")
-                source = f"title={title}"
-            else:
-                source = "desktop"
-            fps = int(self.fps.get().split()[0])
-            if hide_for_screen_capture:
-                self.root.iconify()
-                self.root.update_idletasks()
-            audio = dict(zip(self.audio_box['values'], AUDIO_CHOICES))[self.audio.get()]
-            self.recorder.start(output, source, fps, audio=audio)
-        except Exception as exc:
-            if hide_for_screen_capture:
-                self.root.deiconify()
-                self.root.lift()
-            messagebox.showerror("Could not start recording", str(exc), parent=self.root)
-            return
-
-        self.hide_for_screen_capture = hide_for_screen_capture
-        self.recovering = False
-        self.recover_button.configure(state="disabled")
-        self.latest_recording = self.recorder.output
-        self.started_at = self.recorder.started_at
-        self.status.set(f"Recording: {self.latest_recording.name}")
-        self.record_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.show_button.configure(state="disabled")
-        self.folder_button.configure(state="disabled")
-        self.title_box.configure(state="disabled")
-        self.mode_box.configure(state="disabled")
-        self.refresh_button.configure(state="disabled")
-        self.browse_button.configure(state="disabled")
-        self.filename_entry.configure(state="disabled")
-        self.folder_entry.configure(state="disabled")
-        self.fps_box.configure(state="disabled")
-        self.audio_box.configure(state="disabled")
-        self.schedule_tick(250)
-
-    def stop_recording(self) -> None:
-        if self.recorder.process is None or self.finish_job:
-            return
-        self.stop_button.configure(state="disabled")
-        self.status.set("Finalizing recording…")
-        self.finish_job = self.finish_pool.submit(finish_recording, self.recorder)
-        self.schedule_tick(60)
-
-    def recover_recording(self) -> None:
-        if self.recorder.process is not None or self.finish_job:
-            return
-        manifest = filedialog.askopenfilename(
-            title="Choose retained capture.json", initialdir=str(Path(self.folder.get()) / ".screen-work"),
-            filetypes=(("Capture session", "capture.json"),), parent=self.root)
-        if not manifest:
-            return
-        session = Path(manifest).parent
-        output = filedialog.asksaveasfilename(
-            title="Save recovered recording", initialdir=self.folder.get(),
-            initialfile="recovered-recording.mp4", defaultextension=".mp4",
-            filetypes=(("MP4 video", "*.mp4"),), parent=self.root)
-        if not output:
-            return
-        self.recovering = True
-        self.recorder.state = "recovering"
-        self.status.set("Reading retained recording…")
-        self.recover_button.configure(state="disabled")
-        self.record_button.configure(state="disabled")
-        self.show_button.configure(state="disabled")
-        self.folder_button.configure(state="disabled")
-        self.finish_job = self.finish_pool.submit(self.finish_recovery, session, Path(output))
-        self.schedule_tick(60)
-
-    def finish_recovery(self, session, output):
-        result = finalize_session(session, output=output, recovering=True,
-                                  on_state=self.recorder.set_state)
-        self.recorder.result = result
-        return Path(result["files"][0]), ""
-
-    def display_finished_recording(self) -> None:
-        job, self.finish_job = self.finish_job, None
-        restore_after_stop = self.hide_for_screen_capture
-        try:
-            path, details = job.result()
-        except Exception as error:
-            path, details = None, str(error)
-        self.hide_for_screen_capture = False
-        self.started_at = None
-        self.latest_recording = path or self.latest_recording
-        if path and not details:
-            self.status.set(f"{'Recovered' if self.recovering else 'Saved'}: {path.name}")
-            if self.recorder.result and self.recorder.result.get("warning"):
-                messagebox.showwarning("Recording saved", self.recorder.result["warning"], parent=self.root)
-        elif not details:
-            self.status.set("No recording was saved.")
-        self.elapsed.set("")
-        self.record_button.configure(state="normal")
-        self.recover_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.show_button.configure(state="normal" if self.latest_recording and self.latest_recording.exists() else "disabled")
-        self.folder_button.configure(state="normal")
-        self.mode_box.configure(state="readonly")
-        self.on_mode_changed()
-        self.refresh_button.configure(state="normal" if self.mode.get() == "Window" else "disabled")
-        self.browse_button.configure(state="normal")
-        self.filename_entry.configure(state="normal")
-        self.folder_entry.configure(state="normal")
-        self.fps_box.configure(state="readonly")
-        self.audio_box.configure(state="readonly")
-        if details:
-            action = "Recovery" if self.recovering else "Recording"
-            self.status.set(f'{action} failed; diagnostic files retained.')
-            messagebox.showerror(f"{action} ended with an error", details, parent=self.root)
-        if self.close_when_finished:
-            self.destroy()
-        elif restore_after_stop:
-            self.root.deiconify()
-            self.root.lift()
-
-    def show_latest(self) -> None:
-        if not self.latest_recording or not self.latest_recording.exists():
-            messagebox.showinfo("No recording yet", "Record a screen first, then show it here.", parent=self.root)
-            return
-        try:
-            os.startfile(str(self.latest_recording))
-        except OSError as exc:
-            messagebox.showerror("Could not open recording", str(exc), parent=self.root)
-
-    def open_folder(self) -> None:
-        folder = Path(self.folder.get()).expanduser()
-        folder.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(folder))
-
-    def schedule_tick(self, delay) -> None:
-        if self.timer_id is None:
-            self.timer_id = self.root.after(delay, self.tick)
-
-    def tick(self) -> None:
-        self.timer_id = None
-        if self.finish_job:
-            if self.finish_job.done():
-                self.display_finished_recording()
-            else:
-                labels = {"verifying": "Checking audio and video…", "publishing": "Saving verified recording…",
-                          "recovering": "Reading retained recording…"}
-                self.status.set(labels.get(self.recorder.state, "Finalizing recording…"))
-                self.schedule_tick(80)
-        elif self.recorder.running and self.started_at is not None:
-            seconds = int(time.monotonic() - self.started_at)
-            self.elapsed.set(f"Elapsed: {seconds // 60:02d}:{seconds % 60:02d}")
-            try:
-                chunks = self.recorder.written_progress()["completed_fragments"]
-                noun = "segment" if chunks == 1 else "segments"
-                self.status.set(f"Recording · {chunks} written {noun}")
-            except (OSError, ValueError):
-                self.status.set("Recording · recovery data pending")
-            self.schedule_tick(250)
-        elif self.recorder.process is not None:
-            self.stop_recording()
-
-    def destroy(self) -> None:
-        if self.timer_id is not None:
-            self.root.after_cancel(self.timer_id)
-        self.finish_pool.shutdown(wait=False)
-        self.root.destroy()
-
-    def close(self) -> None:
-        if self.finish_job:
-            self.close_when_finished = True
-            return
-        if self.recorder.process is not None:
-            if not messagebox.askyesno("Recording in progress", "Stop the recording and close Screen Tools?", parent=self.root):
-                return
-            self.close_when_finished = True
-            self.stop_recording()
-            return
-        self.destroy()
-
 def shutterpane_executable() -> Path | None:
     candidates: list[Path] = []
     override = os.environ.get("SHUTTERPANE_EXE")
@@ -905,8 +552,8 @@ def launch_shutterpane(*extra_args: str) -> bool:
     return True
 
 
-def run_capture() -> int:
-    if launch_shutterpane("--capture"):
+def _launch_desktop(*extra_args: str) -> int:
+    if launch_shutterpane(*extra_args):
         return 0
     print(
         "Shutterpane desktop app is not installed yet. Run install-desktop.ps1 first.",
@@ -915,18 +562,12 @@ def run_capture() -> int:
     return 1
 
 
-def run_gui(legacy_tk: bool = False) -> int:
-    if not legacy_tk and launch_shutterpane():
-        return 0
-    try:
-        ffmpeg_executable()
-    except RuntimeError as exc:
-        messagebox.showerror("Screen Tools", str(exc))
-        return 1
-    root = tk.Tk()
-    ScreenToolsWindow(root)
-    root.mainloop()
-    return 0
+def run_capture() -> int:
+    return _launch_desktop("--capture")
+
+
+def run_gui() -> int:
+    return _launch_desktop()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -934,8 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Save Windows screenshots and screen recordings with optional audio."
     )
     commands = parser.add_subparsers(dest="command")
-    gui = commands.add_parser("gui", help="open the Shutterpane desktop app")
-    gui.add_argument("--legacy-tk", action="store_true", help="open the fallback Tk recorder window")
+    commands.add_parser("gui", help="open the Shutterpane desktop app")
     commands.add_parser("capture", help="open the Shutterpane region capture overlay")
 
     record = commands.add_parser("record", help="record until Ctrl+C or --duration")
@@ -1076,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_record_bridge(args)
     if command == "capture":
         return run_capture()
-    return run_gui(legacy_tk=getattr(args, "legacy_tk", False))
+    return run_gui()
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ For a separate interrupted MP4 containing its own audio tracks, use Video Tools 
 
 ## Continue development
 
-The Recorder and GUI live in `screen_tools.py`. Session locks, safe receipt writes, prefix scanning, WAV repair, verification, and publication live in `recording_recovery.py`. Optional device capture remains in `recording_audio.py` and `wasapi_capture.cs`.
+The Recorder lives in `screen_tools.py` and the desktop UI lives in `src/`. Session locks, safe receipt writes, prefix scanning, WAV repair, verification, and publication live in `recording_recovery.py`. Optional device capture remains in `recording_audio.py` and `wasapi_capture.cs`.
 
 ```powershell
 py -3.12 -m unittest discover -s tests -p test_recording_recovery.py -v

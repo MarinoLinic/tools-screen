@@ -6,7 +6,6 @@ pub enum Icon {
     Viewfinder,
     Crop,
     Fullscreen,
-    Window,
     Select,
     Pen,
     Line,
@@ -24,13 +23,10 @@ pub enum Icon {
     Save,
     QuickSave,
     Record,
-    Stop,
     Pin,
     Close,
-    Folder,
     Play,
     Refresh,
-    Recover,
 }
 
 impl From<Tool> for Icon {
@@ -83,11 +79,6 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_stroke(b, 2.0, stroke, egui::StrokeKind::Middle);
             let k = side * 0.20;
             painter.line_segment([b.left_top() + vec2(k, k * 0.6), b.right_top() - vec2(k, -k * 0.6)], stroke);
-        }
-        Icon::Window => {
-            let b = r.shrink(side * 0.06);
-            painter.rect_stroke(b, 2.0, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([pos2(b.left(), b.top() + side * 0.24), pos2(b.right(), b.top() + side * 0.24)], stroke);
         }
         Icon::Select => {
             let tip = pos2(r.left() + side * 0.22, r.top() + side * 0.10);
@@ -216,9 +207,6 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(c, side * 0.42, stroke);
             painter.circle_filled(c, side * 0.24, color);
         }
-        Icon::Stop => {
-            painter.rect_filled(r.shrink(side * 0.20), 2.0, color);
-        }
         Icon::Pin => {
             painter.circle_stroke(pos2(c.x, r.top() + side * 0.32), side * 0.20, stroke);
             painter.line_segment([pos2(c.x, r.top() + side * 0.52), pos2(c.x, r.bottom() - side * 0.10)], stroke);
@@ -228,11 +216,6 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
             painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
         }
-        Icon::Folder => {
-            let b = Rect::from_min_max(pos2(r.left() + side * 0.08, r.top() + side * 0.24), pos2(r.right() - side * 0.08, r.bottom() - side * 0.14));
-            painter.rect_stroke(b, 2.0, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([pos2(b.left(), b.top()), pos2(b.left() + side * 0.32, b.top() - side * 0.12)], stroke);
-        }
         Icon::Play => {
             let pts = vec![
                 pos2(r.left() + side * 0.24, r.top() + side * 0.16),
@@ -241,7 +224,7 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ];
             painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
         }
-        Icon::Refresh | Icon::Recover => {
+        Icon::Refresh => {
             let rad = side * 0.34;
             let segs = 12;
             let pts: Vec<Pos2> = (0..=segs)

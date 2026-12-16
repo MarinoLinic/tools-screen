@@ -213,19 +213,8 @@ impl Tool {
         }
     }
 
-    pub fn uses_color(self) -> bool {
-        !matches!(self, Tool::Select | Tool::Blur)
-    }
-
     pub fn uses_font_size(self) -> bool {
         matches!(self, Tool::Text)
-    }
-
-    pub fn uses_stroke(self) -> bool {
-        matches!(
-            self,
-            Tool::Pen | Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse | Tool::Highlighter
-        )
     }
 }
 
@@ -744,14 +733,6 @@ impl AnnotationDocument {
         (0..self.items.len())
             .rev()
             .find(|&idx| self.items[idx].hit_test(pt, tolerance))
-    }
-
-    pub fn clear(&mut self) {
-        if !self.items.is_empty() {
-            self.snapshot();
-            self.items.clear();
-            self.selected = None;
-        }
     }
 }
 
