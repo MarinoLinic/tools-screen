@@ -270,7 +270,7 @@ def annotate_media(input_path, output_path, spec_path, *, probe, ffmpeg):
             previous = 'video'
         graph = work / 'filters.txt'
         graph.write_text(';\n'.join(filters), encoding='utf-8')
-        command += ['-filter_complex_script', str(graph), '-map', f'[{previous}]', '-map_metadata', '-1']
+        command += ['-/filter_complex', str(graph), '-map', f'[{previous}]', '-map_metadata', '-1']
         if preserve_audio:
             command += ['-map', '0:a?', '-c:a', 'aac', '-b:a', '192k']
         else:
