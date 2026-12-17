@@ -305,6 +305,8 @@ pub enum Annotation {
         font: TextFont,
         pos: [f32; 2],
         max_width: f32,
+        #[serde(default)]
+        fixed_width: bool,
         content: String,
         color: [u8; 4],
         font_size: f32,
@@ -382,24 +384,11 @@ impl Annotation {
                 max_width,
                 content,
                 font_size,
-                bg_color,
+                fixed_width,
                 ..
             } => {
-                let pad_x = if bg_color.is_some() {
-                    (*font_size * 0.34).clamp(5.0, 14.0)
-                } else {
-                    2.0
-                };
-                let pad_y = if bg_color.is_some() {
-                    (*font_size * 0.22).clamp(3.0, 10.0)
-                } else {
-                    2.0
-                };
-                let (w, h) = font.text_box_metrics(content, *font_size, *max_width);
-                (
-                    [pos[0] - pad_x, pos[1] - pad_y],
-                    [pos[0] + w + pad_x, pos[1] + h + pad_y],
-                )
+                let layout = font.label_layout(content, *font_size, *max_width, *fixed_width);
+                layout.bounds(*pos)
             }
             Annotation::Step { center, radius, .. } => (
                 [center[0] - radius - 3.0, center[1] - radius - 3.0],
@@ -604,6 +593,24 @@ pub enum TextFont {
     Consolas,
 }
 
+/// The label origin is the top left of the content area, inside the padding.
+/// Only a manually resized label reserves the entire wrap width.
+pub(crate) struct LabelLayout {
+    pub lines: Vec<String>,
+    pub width: f32,
+    pub height: f32,
+    pub line_height: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+}
+
+impl LabelLayout {
+    pub fn bounds(&self, [x, y]: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+        ([x - self.pad_x, y - self.pad_y],
+         [x + self.width + self.pad_x, y + self.height + self.pad_y])
+    }
+}
+
 impl TextFont {
     pub const ALL: [Self; 4] = [Self::Segoe, Self::Bold, Self::Georgia, Self::Consolas];
 
@@ -682,9 +689,19 @@ impl TextFont {
         (lines, widest)
     }
 
-    fn text_box_metrics(self, content: &str, size: f32, max_width: f32) -> (f32, f32) {
-        let (lines, width) = self.layout(content, size, max_width);
-        (width.max(size * 1.4) + 4.0, lines.len() as f32 * size * 1.28 + 2.0)
+    pub(crate) fn label_layout(
+        self, content: &str, size: f32, max_width: f32, fixed_width: bool,
+    ) -> LabelLayout {
+        let (lines, measured) = self.layout(content, size, max_width);
+        let line_height = size * 1.28;
+        LabelLayout {
+            width: if fixed_width { max_width } else { measured.ceil().max(32.0).min(max_width) },
+            height: lines.len() as f32 * line_height,
+            line_height,
+            pad_x: (size * 0.34).clamp(5.0, 14.0),
+            pad_y: (size * 0.22).clamp(3.0, 10.0),
+            lines,
+        }
     }
 }
 

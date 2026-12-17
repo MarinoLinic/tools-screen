@@ -46,6 +46,7 @@ struct TextDraft {
     editing_index: Option<usize>,
     pos: [f32; 2],
     max_width: f32,
+    fixed_width: bool,
     text: String,
     color: [u8; 4],
     font: TextFont,
@@ -322,6 +323,7 @@ impl OverlayState {
         let item = Annotation::Text {
             pos: draft.pos,
             max_width: draft.max_width,
+            fixed_width: draft.fixed_width,
             content: trimmed.to_string(),
             color: draft.color,
             font: draft.font,
@@ -350,6 +352,7 @@ impl OverlayState {
         let Some(Annotation::Text {
             pos,
             max_width,
+            fixed_width,
             content,
             color,
             font,
@@ -359,8 +362,6 @@ impl OverlayState {
         else {
             return;
         };
-        let sel = self.current_selection_or_desktop();
-        let clamped_w = max_width.clamp(48.0, (sel.right() as f32 - pos[0] - 8.0).max(48.0));
         self.tool = Tool::Text;
         self.text_ink = color;
         self.text_font = font;
@@ -372,7 +373,8 @@ impl OverlayState {
         self.text_draft = Some(TextDraft {
             editing_index: Some(idx),
             pos,
-            max_width: clamped_w,
+            max_width,
+            fixed_width,
             text: content,
             color,
             font,
@@ -395,6 +397,7 @@ impl OverlayState {
             editing_index: None,
             pos: [x, y],
             max_width,
+            fixed_width: false,
             text: String::new(),
             color: self.text_ink,
             font: self.text_font,
@@ -1375,13 +1378,15 @@ impl OverlayState {
             sel.x as f32 + 6.0,
             (sel.right() as f32 - 54.0).max(sel.x as f32 + 6.0),
         );
-        draft.max_width = draft
-            .max_width
-            .clamp(48.0, (sel.right() as f32 - draft.pos[0] - 12.0).max(48.0));
+        let pad_x = (draft.font_size * 0.34).clamp(5.0, 14.0);
+        let available = sel.right() as f32 - draft.pos[0] - pad_x;
+        draft.max_width = draft.max_width.clamp(48.0, available.max(48.0));
 
         let ui_pos = self.phys_to_ui(screen, draft.pos);
-        let max_ui_w = (draft.max_width * ui_scale).clamp(48.0, (sel_ui.right() - ui_pos.x - 8.0).max(48.0));
-        let scaled_font = (draft.font_size * ui_scale).clamp(10.0, 96.0);
+        let layout = draft.font.label_layout(&draft.text, draft.font_size, draft.max_width, draft.fixed_width);
+        let width = layout.width * ui_scale;
+        let padding = vec2(layout.pad_x, layout.pad_y) * ui_scale;
+        let scaled_font = draft.font_size * ui_scale;
         let color = Color32::from_rgba_unmultiplied(
             draft.color[0],
             draft.color[1],
@@ -1397,22 +1402,50 @@ impl OverlayState {
         let mut settled_focus = false;
         let area_resp = egui::Area::new(egui::Id::unique("overlay_inline_text"))
             .order(Order::Foreground)
-            .fixed_pos(ui_pos - vec2(6.0, 4.0))
+            .fixed_pos(ui_pos - padding)
             .show(ctx, |ui| {
-                ui.set_max_width(max_ui_w + 16.0);
+                ui.set_max_width(width + padding.x * 2.0);
                 Frame::new()
                     .fill(fill)
                     .stroke(Stroke::new(1.0, Color32::from_rgb(97, 226, 198)))
                     .corner_radius(6)
-                    .inner_margin(Margin::symmetric(6, 4))
+                    .inner_margin(Margin::symmetric(
+                        (padding.x.round() as i8 - 1).max(0), (padding.y.round() as i8 - 1).max(0),
+                    ))
                     .show(ui, |ui| {
-                        ui.set_max_width(max_ui_w);
+                        ui.set_width(width);
+                        ui.spacing_mut().interact_size.y = layout.line_height * ui_scale;
+                        let font = draft.font.id(scaled_font);
+                        // Let the box grow with the text. Wrapping at last frame's
+                        // width would momentarily push every new word onto a new row.
+                        let wrap = (draft.max_width - layout.pad_x).max(1.0) * ui_scale;
+                        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+                            let mut job = egui::text::LayoutJob::simple(
+                                text.as_str().to_owned(), font.clone(), color, wrap,
+                            );
+                            job.halign = egui::Align::Center;
+                            job.keep_trailing_whitespace = true;
+                            job.sections[0].format.line_height = Some(layout.line_height * ui_scale);
+                            let mut galley = ui.fonts_mut(|f| f.layout_job(job));
+                            // While typing, leave a blank row for the caret after Enter.
+                            if galley.mesh_bounds.is_finite() && !text.as_str().ends_with('\n') {
+                                let dy = galley.rect.center().y - galley.mesh_bounds.center().y;
+                                let g = std::sync::Arc::make_mut(&mut galley);
+                                for row in &mut g.rows {
+                                    row.pos.y += dy;
+                                }
+                                g.mesh_bounds = g.mesh_bounds.translate(vec2(0.0, dy));
+                            }
+                            galley
+                        };
                         let edit = egui::TextEdit::multiline(&mut draft.text)
                             .id(egui::Id::unique("overlay_inline_text_edit"))
                             .frame(Frame::NONE)
                             .font(draft.font.id(scaled_font))
                             .text_color(color)
-                            .desired_width(max_ui_w)
+                            .align(Align2::CENTER_CENTER)
+                            .layouter(&mut layouter)
+                            .desired_width(width)
                             .desired_rows(1);
                         let resp = ui.add(edit);
                         if draft.just_opened {
@@ -1920,14 +1953,12 @@ impl OverlayState {
                         }
                     }
                     Annotation::Text {
-                        pos,
-                        max_width,
                         font_size,
                         ..
                     } => {
                         let (bmin, bmax) = item.bounding_box();
                         let mid_y = (bmin[1] + bmax[1]) * 0.5;
-                        let right_handle = [(pos[0] + max_width).max(bmax[0]), mid_y];
+                        let right_handle = [bmax[0], mid_y];
                         if dist(pos_phys, right_handle) <= tol {
                             self.drag = Some(DragAction::ResizeTextWidth {
                                 index: sel_idx,
@@ -2182,11 +2213,13 @@ impl OverlayState {
                         width: bounds.2,
                         height: bounds.3,
                     });
-                    if let Some(Annotation::Text { pos, max_width, .. }) =
+                    if let Some(Annotation::Text { pos, max_width, fixed_width, font_size, .. }) =
                         self.doc.items.get_mut(*index)
                     {
-                        let avail = (sel.right() as f32 - pos[0] - 8.0).max(60.0);
-                        *max_width = (pos_phys[0] - pos[0]).clamp(60.0, avail);
+                        let pad = (*font_size * 0.34).clamp(5.0, 14.0);
+                        let avail = (sel.right() as f32 - pos[0] - pad).max(48.0);
+                        *max_width = (pos_phys[0] - pos[0] - pad).clamp(48.0, avail);
+                        *fixed_width = true;
                     }
                 }
                 DragAction::DrawAnnotation { draft } => match draft {
@@ -2467,38 +2500,35 @@ impl OverlayState {
             Annotation::Text {
                 pos,
                 max_width,
+                fixed_width,
                 content,
                 color,
                 font,
                 font_size,
                 bg_color,
             } => {
-                let p = self.phys_to_ui(screen, *pos);
-                let sz = (*font_size * scale).max(10.0);
-                let line_h = (*font_size * 1.28) * scale;
-                let (wrapped, _) = font.layout(content, *font_size, *max_width);
-                let mut galleys = Vec::with_capacity(wrapped.len());
-                let mut max_w = 0.0f32;
-                for line in &wrapped {
+                let layout = font.label_layout(content, *font_size, *max_width, *fixed_width);
+                let (min, max) = layout.bounds(*pos);
+                let rect = Rect::from_min_max(self.phys_to_ui(screen, min), self.phys_to_ui(screen, max));
+                if let Some(bg) = bg_color && bg[3] > 0 {
+                    painter.rect_filled(rect, 6.0 * scale, to_color32(*bg));
+                }
+                let mut ink = Rect::NOTHING;
+                let mut rows = Vec::new();
+                for (idx, line) in layout.lines.iter().enumerate() {
                     let g = painter.layout_no_wrap(
-                        line.clone(),
-                        font.id(sz),
-                        to_color32(*color),
+                        line.trim_end().to_owned(), font.id(*font_size * scale), to_color32(*color),
                     );
-                    max_w = max_w.max(g.size().x);
-                    galleys.push(g);
+                    if g.mesh_bounds.is_finite() {
+                        let offset = vec2(-g.mesh_bounds.center().x, idx as f32 * layout.line_height * scale);
+                        ink |= g.mesh_bounds.translate(offset);
+                        rows.push((g, offset));
+                    }
                 }
-                let total_h = (galleys.len().max(1) as f32) * line_h;
-                let text_rect = Rect::from_min_size(p, vec2(max_w.max(4.0), total_h.max(sz)));
-                if let Some(bg) = bg_color
-                    && bg[3] > 0
-                {
-                    let pad_x = ((*font_size * 0.34).clamp(5.0, 14.0)) * scale;
-                    let pad_y = ((*font_size * 0.22).clamp(3.0, 10.0)) * scale;
-                    painter.rect_filled(text_rect.expand2(vec2(pad_x, pad_y)), 6.0, to_color32(*bg));
-                }
-                for (idx, g) in galleys.into_iter().enumerate() {
-                    painter.galley(pos2(p.x, p.y + (idx as f32) * line_h), g, to_color32(*color));
+                // Center the visible glyphs, excluding ascender/descender space.
+                for (g, offset) in rows {
+                    let origin = rect.center() + offset - vec2(0.0, ink.center().y);
+                    painter.galley(origin, g, to_color32(*color));
                 }
             }
         }
@@ -2523,15 +2553,14 @@ impl OverlayState {
                         painter.circle_stroke(p, 5.0, Stroke::new(1.0, Color32::WHITE));
                     }
                 }
-                Annotation::Text { pos, max_width, .. } => {
+                Annotation::Text { .. } => {
                     let corner = ui_box.right_bottom();
                     painter.rect_filled(
                         Rect::from_center_size(corner, vec2(9.0, 9.0)),
                         2.0,
                         Color32::from_rgb(97, 226, 198),
                     );
-                    let width_x = self.phys_to_ui(screen, [pos[0] + max_width, 0.0]).x.max(ui_box.right());
-                    let width_handle = pos2(width_x, ui_box.center().y);
+                    let width_handle = ui_box.right_center();
                     painter.rect_filled(
                         Rect::from_center_size(width_handle, vec2(7.0, 12.0)),
                         2.0,
@@ -2591,6 +2620,7 @@ impl OverlayState {
         self.doc.push(Annotation::Text {
             pos: [235.0, 320.0],
             max_width: 260.0,
+            fixed_width: false,
             content: "Review this area".to_string(),
             color: [255, 255, 255, 255],
             font: TextFont::default(),

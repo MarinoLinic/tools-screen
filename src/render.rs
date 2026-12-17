@@ -293,6 +293,7 @@ fn render_annotation(
             font,
             pos,
             max_width,
+            fixed_width,
             content,
             color,
             font_size,
@@ -301,8 +302,7 @@ fn render_annotation(
             render_text_annotation(
                 pixmap,
                 [pos[0] - ox, pos[1] - oy],
-                *max_width,
-                content,
+                font.label_layout(content, *font_size, *max_width, *fixed_width),
                 *color,
                 *font_size,
                 font.available(),
@@ -429,42 +429,37 @@ fn fill_path(pixmap: &mut tiny_skia::PixmapMut, path: &tiny_skia::Path, color: [
 fn render_text_annotation(
     pixmap: &mut tiny_skia::PixmapMut,
     pos: [f32; 2],
-    max_width: f32,
-    content: &str,
+    layout: crate::annotations::LabelLayout,
     color: [u8; 4],
     font_size: f32,
     font: TextFont,
     bg_color: Option<[u8; 4]>,
     fonts: &FontCache,
 ) {
-    if content.trim().is_empty() {
+    if layout.lines.iter().all(|l| l.trim().is_empty()) {
         return;
     }
     let width = pixmap.width().max(1);
     let height = pixmap.height().max(1);
     let hex_color = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
     let opacity = (color[3] as f32) / 255.0;
-    let line_height = font_size * 1.28;
-    let start_y = pos[1] + font_size * 0.92;
-    let (wrapped, _) = font.layout(content, font_size, max_width);
     let family = match font {
         TextFont::Segoe | TextFont::Bold => &fonts.primary_family,
         _ => font.label(),
     };
     let weight = if font == TextFont::Bold { 700 } else { 400 };
-    let mut tspans = String::new();
-    for (idx, line) in wrapped.iter().enumerate() {
-        let y = start_y + (idx as f32) * line_height;
-        let escaped = escape_xml(if line.is_empty() { " " } else { line });
-        tspans.push_str(&format!(
-            r#"<tspan x="{:.2}" y="{:.2}" xml:space="preserve">{}</tspan>"#,
-            pos[0], y, escaped
+    let mut rows = String::new();
+    for (idx, line) in layout.lines.iter().enumerate() {
+        let y = idx as f32 * layout.line_height;
+        let escaped = escape_xml(line.trim_end());
+        rows.push_str(&format!(
+            r#"<text x="0" y="{y:.2}" xml:space="preserve">{escaped}</text>"#
         ));
     }
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
-<text font-family="{family}, sans-serif" font-size="{font_size:.2}" font-weight="{weight}" fill="{hex_color}" fill-opacity="{opacity:.3}">{tspans}</text>
-</svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"
+        font-family="{family}, sans-serif" font-size="{font_size:.2}" font-weight="{weight}"
+        fill="{hex_color}" fill-opacity="{opacity:.3}">{rows}</svg>"##,
         family = escape_xml(family),
     );
     let mut opt = usvg::Options {
@@ -476,25 +471,27 @@ fn render_text_annotation(
     let Ok(tree) = usvg::Tree::from_str(&svg, &opt) else {
         return;
     };
-    if let Some(bg) = bg_color
-        && bg[3] > 0
-        && let Some(bbox) = tree.root().abs_bounding_box()
-        && bbox.width() > 0.0
-        && bbox.height() > 0.0
+    let (min, max) = layout.bounds(pos);
+    if let Some(bg) = bg_color && bg[3] > 0
+        && let Some(rect) = tiny_skia::Rect::from_ltrb(min[0], min[1], max[0], max[1])
     {
-        let pad_x = (font_size * 0.34).clamp(5.0, 14.0);
-        let pad_y = (font_size * 0.22).clamp(3.0, 10.0);
-        if let Some(bg_rect) = tiny_skia::Rect::from_xywh(
-            bbox.left() - pad_x,
-            bbox.top() - pad_y,
-            bbox.width() + pad_x * 2.0,
-            bbox.height() + pad_y * 2.0,
-        ) {
-            let path = rounded_rect_path(bg_rect, 6.0);
-            fill_path(pixmap, &path, bg);
-        }
+        fill_path(pixmap, &rounded_rect_path(rect, 6.0), bg);
     }
-    resvg::render(&tree, tiny_skia::Transform::identity(), pixmap);
+
+    // SVG's text box includes font leading. Center each row by its actual
+    // outlines, then translate the rows together to keep baseline spacing.
+    let rows: Vec<_> = tree.root().children().iter().filter_map(|node| {
+        let usvg::Node::Text(text) = node else { return None };
+        Some((node, text.flattened().abs_bounding_box()?, node.abs_layer_bounding_box()?))
+    }).collect();
+    let top = rows.iter().map(|(_, ink, _)| ink.top()).fold(f32::INFINITY, f32::min);
+    let bottom = rows.iter().map(|(_, ink, _)| ink.bottom()).fold(f32::NEG_INFINITY, f32::max);
+    for (node, ink, layer) in rows {
+        // render_node positions the layer's top-left corner at the origin.
+        let dx = layer.x() + (min[0] + max[0] - ink.left() - ink.right()) * 0.5;
+        let dy = layer.y() + (min[1] + max[1] - top - bottom) * 0.5;
+        resvg::render_node(node, tiny_skia::Transform::from_translate(dx, dy), pixmap);
+    }
 }
 
 fn render_centered_svg_label(
@@ -636,6 +633,36 @@ mod tests {
     use super::*;
     use crate::platform::CapturedDesktop;
 
+    #[cfg(windows)]
+    #[test]
+    fn resized_label_centers_each_row_and_the_whole_ink_block() {
+        let fonts = FontCache::load();
+        let crop = SelectionRect { x: 0, y: 0, width: 320, height: 128 };
+        let blank = RgbaImage::from_pixel(320, 128, image::Rgba([0, 0, 0, 255]));
+        for font in TextFont::ALL {
+            if font.bytes().is_none() { continue; }
+            let mark = Annotation::Text {
+                font, pos: [40.0, 24.0], max_width: 240.0, fixed_width: true,
+                content: "Upper row\nj".into(), font_size: 30.0,
+                color: [255; 4], bg_color: Some([30, 30, 30, 255]),
+            };
+            let (lo, hi) = mark.bounding_box();
+            let out = composite_selection(&blank, (0, 0), crop, &[mark], &fonts).unwrap();
+            let ink: Vec<_> = out.enumerate_pixels()
+                .filter(|(_, _, px)| px[0] > 110)
+                .map(|(x, y, _)| (x, y)).collect();
+            let mid_y = (lo[1] + hi[1]) * 0.5;
+            let (first, last) = (ink.first().unwrap().1, ink.last().unwrap().1);
+            assert!((((first + last + 1) as f32 * 0.5) - mid_y).abs() <= 1.0, "{font:?}");
+            for top in [true, false] {
+                let xs = ink.iter().filter(|(_, y)| ((*y as f32) < mid_y) == top).map(|p| p.0);
+                let min = xs.clone().min().unwrap();
+                let max = xs.max().unwrap();
+                assert!(((min + max + 1) as i32 - 320).abs() <= 2, "{font:?} {min}..{max}");
+            }
+        }
+    }
+
     #[test]
     fn protected_pixels_cannot_affect_export_even_under_an_overlapping_mosaic() {
         let fonts = FontCache::load();
@@ -721,6 +748,7 @@ mod tests {
                 font: TextFont::default(),
                 pos: [52.0, 106.0],
                 max_width: 140.0,
+                fixed_width: false,
                 content: "Čaj – Šuma wrapped line".to_string(),
                 color: [255, 255, 255, 255],
                 font_size: 18.0,
