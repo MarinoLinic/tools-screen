@@ -1,7 +1,7 @@
 use crate::{
     annotations::{
         ALL_HANDLES, HighlightStyle, MaskStyle, Annotation, AnnotationDocument, ResizeHandle, SelectionRect, Tool,
-        snap_endpoint, wrap_text_lines,
+        snap_endpoint, TextFont,
     },
     icons::{self, Icon},
     platform::CapturedDesktop,
@@ -48,6 +48,7 @@ struct TextDraft {
     max_width: f32,
     text: String,
     color: [u8; 4],
+    font: TextFont,
     font_size: f32,
     bg_color: Option<[u8; 4]>,
     just_opened: bool,
@@ -117,6 +118,7 @@ pub struct OverlayState {
     pub tool: Tool,
     pub color: [u8; 4],
     pub stroke: f32,
+    text_font: TextFont,
     pub font_size: f32,
     pub text_bg_enabled: bool,
     pub text_bg_color: [u8; 4],
@@ -155,6 +157,7 @@ impl OverlayState {
             tool: Tool::Select,
             color: settings.default_color,
             stroke: settings.default_stroke,
+            text_font: settings.text_font.available(),
             font_size: settings.default_font_size,
             text_bg_enabled: settings.text_bg_enabled,
             text_bg_color: settings.text_bg_color,
@@ -197,6 +200,7 @@ impl OverlayState {
     pub fn persist_preferences(&self, settings: &mut AppSettings) {
         settings.default_color = self.color;
         settings.default_stroke = self.stroke;
+        settings.text_font = self.text_font;
         settings.default_font_size = self.font_size;
         settings.text_bg_enabled = self.text_bg_enabled;
         settings.text_bg_color = self.text_bg_color;
@@ -320,6 +324,7 @@ impl OverlayState {
             max_width: draft.max_width,
             content: trimmed.to_string(),
             color: draft.color,
+            font: draft.font,
             font_size: draft.font_size,
             bg_color: draft.bg_color,
         };
@@ -332,6 +337,7 @@ impl OverlayState {
         } else {
             self.doc.push(item);
         }
+        self.text_font = draft.font;
         self.font_size = draft.font_size;
         self.text_ink = draft.color;
         self.text_bg_enabled = draft.bg_color.is_some();
@@ -346,6 +352,7 @@ impl OverlayState {
             max_width,
             content,
             color,
+            font,
             font_size,
             bg_color,
         }) = self.doc.items.get(idx).cloned()
@@ -356,6 +363,7 @@ impl OverlayState {
         let clamped_w = max_width.clamp(48.0, (sel.right() as f32 - pos[0] - 8.0).max(48.0));
         self.tool = Tool::Text;
         self.text_ink = color;
+        self.text_font = font;
         self.font_size = font_size;
         self.text_bg_enabled = bg_color.is_some();
         if let Some(bg) = bg_color {
@@ -367,6 +375,7 @@ impl OverlayState {
             max_width: clamped_w,
             text: content,
             color,
+            font,
             font_size,
             bg_color,
             just_opened: true,
@@ -388,6 +397,7 @@ impl OverlayState {
             max_width,
             text: String::new(),
             color: self.text_ink,
+            font: self.text_font,
             font_size: self.font_size,
             bg_color: self.text_bg_enabled.then_some(self.text_bg_color),
             just_opened: true,
@@ -423,6 +433,7 @@ impl OverlayState {
 
         let mut outcome = OverlayOutcome::None;
         let started_with_text_draft = self.text_draft.is_some();
+        let font_menu_open = egui::Popup::is_any_open(&ctx);
         // Finish a rapid drag before handling shortcuts from the same frame.
         let handled_drag = self.drag.is_some() && !started_with_text_draft;
         if handled_drag {
@@ -434,6 +445,7 @@ impl OverlayState {
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
+            if font_menu_open { return; }
             if i.key_pressed(Key::Escape) {
                 if self.text_draft.is_some() {
                     self.commit_text_draft();
@@ -654,11 +666,32 @@ impl OverlayState {
 
             // Pixel dimension badge.
             let badge_text = format!("{} × {} px", sel.width, sel.height);
-            let badge_pos = if sel_ui.top() >= 42.0 {
+            let mut badge_pos = if sel_ui.top() >= 42.0 {
                 pos2(sel_ui.left().max(screen.left() + 8.0), sel_ui.top() - 38.0)
             } else {
                 pos2(sel_ui.left() + 8.0, sel_ui.top() + 10.0)
             };
+            // Keep the entire formatting row clear of the vertical tool rail.
+            // Short selections often need more room than their own width.
+            if let Some(style) = self.style_bar_rect
+                && let Some(badge) = self.size_pill_rect
+                && self.style_target() != StyleTarget::None
+            {
+                let width = badge.width() + 8.0 + style.width();
+                let left = screen.left() + 8.0;
+                let right = screen.right() - 8.0;
+                badge_pos.x = badge_pos.x.min(right - width).max(left);
+                if let Some(rail) = self.rail_rect
+                    && rail.top() < style.bottom() + 6.0 && rail.bottom() > style.top() - 6.0
+                    && badge_pos.x + width > rail.left() - 8.0 && badge_pos.x < rail.right() + 8.0
+                {
+                    if rail.left() - 8.0 - width >= left {
+                        badge_pos.x = rail.left() - 8.0 - width;
+                    } else if rail.right() + 8.0 + width <= right {
+                        badge_pos.x = rail.right() + 8.0;
+                    }
+                }
+            }
             let badge_resp = egui::Area::new(egui::Id::unique("overlay_dim_badge"))
                 .order(Order::Middle)
                 .fixed_pos(badge_pos)
@@ -757,7 +790,7 @@ impl OverlayState {
         if !matches!(outcome, OverlayOutcome::None) || started_with_text_draft || ending_with_text_draft {
             return outcome;
         }
-        if !selecting && !handled_drag {
+        if !selecting && !handled_drag && !font_menu_open {
             self.handle_canvas_pointer(&ctx, screen);
         }
         outcome
@@ -961,20 +994,22 @@ impl OverlayState {
                                         ui.separator();
                                     }
 
-                                    let (mut cur_sz, mut cur_ink, mut cur_bg) =
+                                    let (mut face, mut cur_sz, mut cur_ink, mut cur_bg) =
                                         if let Some(d) = &self.text_draft {
-                                            (d.font_size, d.color, d.bg_color)
+                                            (d.font, d.font_size, d.color, d.bg_color)
                                         } else if let Some(idx) = selected_text_idx
                                             && let Some(Annotation::Text {
+                                                font,
                                                 font_size,
                                                 color,
                                                 bg_color,
                                                 ..
                                             }) = self.doc.items.get(idx)
                                         {
-                                            (*font_size, *color, *bg_color)
+                                            (*font, *font_size, *color, *bg_color)
                                         } else {
                                             (
+                                                self.text_font,
                                                 self.font_size,
                                                 self.text_ink,
                                                 self.text_bg_enabled.then_some(self.text_bg_color),
@@ -984,6 +1019,21 @@ impl OverlayState {
                                     let mut changed_text = false;
                                     let mut snapshot_needed = false;
                                     let mut refocus_draft = false;
+
+                                    egui::ComboBox::from_id_salt("label_font")
+                                        .width(112.0)
+                                        .selected_text(RichText::new(face.label()).font(face.id(13.0)))
+                                        .show_ui(ui, |ui| {
+                                            for font in TextFont::ALL {
+                                                if font.available() != font { continue; }
+                                                let name = RichText::new(font.label()).font(font.id(14.0));
+                                                if ui.selectable_value(&mut face, font, name).clicked() {
+                                                    changed_text = true;
+                                                    snapshot_needed = true;
+                                                    refocus_draft = true;
+                                                }
+                                            }
+                                        });
 
                                     if ui.button("−").clicked() {
                                         snapshot_needed = true;
@@ -1073,6 +1123,7 @@ impl OverlayState {
                                     }
 
                                     if changed_text {
+                                        self.text_font = face;
                                         self.font_size = cur_sz;
                                         self.text_ink = cur_ink;
                                         self.text_bg_enabled = cur_bg.is_some();
@@ -1080,6 +1131,7 @@ impl OverlayState {
                                             self.text_bg_color = bg;
                                         }
                                         if let Some(d) = &mut self.text_draft {
+                                            d.font = face;
                                             d.font_size = cur_sz;
                                             d.color = cur_ink;
                                             d.bg_color = cur_bg;
@@ -1091,12 +1143,14 @@ impl OverlayState {
                                                 self.doc.snapshot();
                                             }
                                             if let Some(Annotation::Text {
+                                                font,
                                                 font_size,
                                                 color,
                                                 bg_color,
                                                 ..
                                             }) = self.doc.items.get_mut(idx)
                                             {
+                                                *font = face;
                                                 *font_size = cur_sz;
                                                 *color = cur_ink;
                                                 *bg_color = cur_bg;
@@ -1356,7 +1410,7 @@ impl OverlayState {
                         let edit = egui::TextEdit::multiline(&mut draft.text)
                             .id(egui::Id::unique("overlay_inline_text_edit"))
                             .frame(Frame::NONE)
-                            .font(FontId::proportional(scaled_font))
+                            .font(draft.font.id(scaled_font))
                             .text_color(color)
                             .desired_width(max_ui_w)
                             .desired_rows(1);
@@ -1396,7 +1450,7 @@ impl OverlayState {
                     .interact_pos()
                     .is_some_and(|p| !rect.expand(4.0).contains(p) && !self.pointer_on_chrome(p))
         });
-        if !guard_just_opened && clicked_outside {
+        if !guard_just_opened && clicked_outside && !egui::Popup::is_any_open(ctx) {
             self.commit_text_draft();
         }
     }
@@ -1796,6 +1850,19 @@ impl OverlayState {
             ctx.set_cursor_icon(cursor);
         }
 
+        // egui recognizes a double-click on release, often in a later frame
+        // than the press that started moving the label.
+        if double_clicked && !over_chrome && self.tool == Tool::Select
+            && let Some(idx) = self.doc.hit_test(pos_phys, 8.0 / self.ui_scale(screen).max(0.5))
+            && matches!(self.doc.items.get(idx), Some(Annotation::Text { .. }))
+        {
+            self.drag = None;
+            self.doc.selected = Some(idx);
+            self.open_text_draft_for_existing(idx);
+            ctx.request_repaint();
+            return;
+        }
+
         if primary_pressed && !over_chrome {
             self.popover = ActivePopover::None;
             self.error_banner = None;
@@ -1882,22 +1949,12 @@ impl OverlayState {
                 }
             }
 
-            // Double-click existing text in Select mode opens inline editing.
-            if double_clicked
-                && let Some(idx) = self.doc.hit_test(pos_phys, 8.0 / self.ui_scale(screen).max(0.5))
-                && matches!(self.doc.items.get(idx), Some(Annotation::Text { .. }))
-            {
-                self.open_text_draft_for_existing(idx);
-                ctx.request_repaint();
-                return;
-            }
-
             if (self.tool == Tool::Select || space) && sel.contains(pos_i32[0], pos_i32[1]) {
                 if !space {
                     let tol = 8.0 / self.ui_scale(screen).max(0.5);
                     if let Some(hit_idx) = self.doc.hit_test(pos_phys, tol) {
                         self.doc.selected = Some(hit_idx);
-                        self.drag = Some(DragAction::MoveAnnotation {
+                        self.drag = (!primary_released).then_some(DragAction::MoveAnnotation {
                             index: hit_idx,
                             last_pos: pos_phys,
                             snapshotted: false,
@@ -1906,7 +1963,7 @@ impl OverlayState {
                     }
                     self.doc.selected = None;
                 }
-                self.drag = Some(DragAction::MoveSelection {
+                self.drag = (!primary_released).then_some(DragAction::MoveSelection {
                     anchor_mouse: pos_i32,
                     start_rect: sel,
                 });
@@ -2412,19 +2469,20 @@ impl OverlayState {
                 max_width,
                 content,
                 color,
+                font,
                 font_size,
                 bg_color,
             } => {
                 let p = self.phys_to_ui(screen, *pos);
                 let sz = (*font_size * scale).max(10.0);
                 let line_h = (*font_size * 1.28) * scale;
-                let wrapped = wrap_text_lines(content, *font_size, *max_width);
+                let (wrapped, _) = font.layout(content, *font_size, *max_width);
                 let mut galleys = Vec::with_capacity(wrapped.len());
                 let mut max_w = 0.0f32;
                 for line in &wrapped {
                     let g = painter.layout_no_wrap(
                         line.clone(),
-                        FontId::proportional(sz),
+                        font.id(sz),
                         to_color32(*color),
                     );
                     max_w = max_w.max(g.size().x);
@@ -2535,6 +2593,7 @@ impl OverlayState {
             max_width: 260.0,
             content: "Review this area".to_string(),
             color: [255, 255, 255, 255],
+            font: TextFont::default(),
             font_size: 22.0,
             bg_color: Some(TEXT_BG),
         });

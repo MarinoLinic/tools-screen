@@ -5,16 +5,16 @@
 
 Fast Windows region screenshots, vector markup, pinned captures, and recoverable MP4 screen recording, paired with a scriptable `screen` CLI.
 
-Press **Print Screen** and drag a box. Choose **Copy** or **Save** for a screenshot. For video, choose **Record** or press **Ctrl+R**. The selection becomes a live recording area. Screenshot annotations stay out of the video.
+Press **Print Screen** and drag a box. Choose **Copy** or **Save** for a screenshot. For video, choose **Record** or press **Ctrl+R**. The selected area stays at normal brightness while the rest of the desktop dims. You can still click outside the recording. The dimming and screenshot annotations stay out of the video.
 
-Wait for the red dot, then use **Stop** on the floating bar. The hub returns after verification so you can open the MP4 or its folder. Set the frame rate, audio source and recording folder in the hub before capturing. Audio starts off by default.
+Wait for the red dot, then use **Stop** on the floating bar. The hub returns after verification. In Session Captures, **Open** plays the MP4 and **Folder** opens its location. The **Open** button beside Recordings opens the current output folder. Set the frame rate, audio source and recording folder in the hub before capturing. Audio starts off by default.
 
 ![Shutterpane capture overlay with markup tools and selection actions](docs/screenshots/shutterpane-overlay.png)
 
 ## What it does
 
 - **Select and annotate** a region at full resolution. Resize it with eight handles. Draw freehand, add lines and arrows, number steps, or highlight with a straight stripe, box, or freehand stroke.
-- **Edit text and fills** by selecting a label, rectangle, or ellipse and changing its background color and opacity. Double-click text to edit it. Drag the side handle to wrap text or the corner to resize it.
+- **Edit text and fills** by selecting a label, rectangle, or ellipse and changing its background color and opacity. Press **T** to add text. Choose Segoe UI, Segoe Bold, Georgia, or Consolas from the font menu. Shutterpane remembers the last font you used. Double-click a label with Select to edit it. Drag the side handle to wrap text or the corner to resize it.
 - **Choose colors** with the color dot. **Apply** sets the current color, **Add** also saves a swatch, and **Reset** restores the defaults. Text has five paired ink and background presets. It starts with near-white on dark slate.
 - **Redact sensitive pixels** with **B**. Cover the entire secret with **Noise** or **Solid**. Both replace the original screenshot pixels in the exported image. **Mosaic** is a visual effect and can reveal text. No screenshot markup protects live recordings.
 - **Copy, save, or pin** a screenshot. The first **Ctrl+S** asks for a folder. Later saves create timestamped PNGs there. To switch folders, use **Browse** next to Screenshots in the hub. Pinned images stay above other windows and zoom with the scroll wheel.

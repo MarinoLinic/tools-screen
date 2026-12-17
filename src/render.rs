@@ -1,5 +1,5 @@
 use crate::annotations::MaskStyle;
-use crate::annotations::{Annotation, SelectionRect, wrap_text_lines};
+use crate::annotations::{Annotation, SelectionRect, TextFont};
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder};
 use resvg::{tiny_skia, usvg};
@@ -14,58 +14,28 @@ use std::{
 pub struct FontCache {
     db: Arc<OnceLock<Arc<usvg::fontdb::Database>>>,
     pub primary_family: String,
-    pub proportional_bytes: Option<Arc<[u8]>>,
-    pub monospace_bytes: Option<Arc<[u8]>>,
 }
 
 impl FontCache {
     pub fn load() -> Self {
-        let mut proportional_bytes = None;
-        let mut monospace_bytes = None;
-        let mut primary_family = "sans-serif".to_string();
-
-        #[cfg(windows)]
-        {
-            let segoe = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
-            if segoe.is_file() {
-                proportional_bytes = fs::read(segoe).ok().map(Arc::from);
-                primary_family = "Segoe UI".to_string();
-            } else if Path::new(r"C:\Windows\Fonts\arial.ttf").is_file() {
-                primary_family = "Arial".to_string();
-            }
-            let consola = Path::new(r"C:\Windows\Fonts\consola.ttf");
-            if consola.is_file() {
-                monospace_bytes = fs::read(consola).ok().map(Arc::from);
-            }
-        }
-
         Self {
             db: Arc::new(OnceLock::new()),
-            primary_family,
-            proportional_bytes,
-            monospace_bytes,
+            primary_family: if TextFont::Segoe.bytes().is_some() { "Segoe UI" } else { "sans-serif" }.into(),
         }
     }
 
     pub fn db(&self) -> Arc<usvg::fontdb::Database> {
         Arc::clone(self.db.get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
-            #[cfg(windows)]
-            {
-                for path in [
-                    r"C:\Windows\Fonts\segoeui.ttf",
-                    r"C:\Windows\Fonts\segoeuib.ttf",
-                    r"C:\Windows\Fonts\arial.ttf",
-                    r"C:\Windows\Fonts\consola.ttf",
-                ] {
-                    let p = Path::new(path);
-                    if p.is_file() {
-                        let _ = db.load_font_file(p);
-                    }
+            for font in TextFont::ALL {
+                if let Some(bytes) = font.bytes() {
+                    db.load_font_data(bytes.to_vec());
                 }
             }
             if db.is_empty() {
                 db.load_system_fonts();
+            } else {
+                db.set_sans_serif_family(&self.primary_family);
             }
             Arc::new(db)
         }))
@@ -73,23 +43,16 @@ impl FontCache {
 
     pub fn apply_to_egui(&self, ctx: &egui::Context) {
         let mut defs = egui::FontDefinitions::default();
-        if let Some(bytes) = &self.proportional_bytes {
-            defs.font_data.insert(
-                "shutterpane_ui".to_string(),
-                egui::FontData::from_owned(bytes.to_vec()).into(),
-            );
-            if let Some(list) = defs.families.get_mut(&egui::FontFamily::Proportional) {
-                list.insert(0, "shutterpane_ui".to_string());
+        for font in TextFont::ALL {
+            let Some(bytes) = font.bytes() else { continue };
+            let name = font.label().to_string();
+            defs.font_data.insert(name.clone(), egui::FontData::from_static(bytes).into());
+            let family = font.id(14.0).family;
+            if !defs.families.contains_key(&family) {
+                let fallback = defs.families[&egui::FontFamily::Proportional].clone();
+                defs.families.insert(family.clone(), fallback);
             }
-        }
-        if let Some(bytes) = &self.monospace_bytes {
-            defs.font_data.insert(
-                "shutterpane_mono".to_string(),
-                egui::FontData::from_owned(bytes.to_vec()).into(),
-            );
-            if let Some(list) = defs.families.get_mut(&egui::FontFamily::Monospace) {
-                list.insert(0, "shutterpane_mono".to_string());
-            }
+            defs.families.entry(family).or_default().insert(0, name);
         }
         ctx.set_fonts(defs);
     }
@@ -327,6 +290,7 @@ fn render_annotation(
             );
         }
         Annotation::Text {
+            font,
             pos,
             max_width,
             content,
@@ -341,6 +305,7 @@ fn render_annotation(
                 content,
                 *color,
                 *font_size,
+                font.available(),
                 *bg_color,
                 fonts,
             );
@@ -468,6 +433,7 @@ fn render_text_annotation(
     content: &str,
     color: [u8; 4],
     font_size: f32,
+    font: TextFont,
     bg_color: Option<[u8; 4]>,
     fonts: &FontCache,
 ) {
@@ -480,7 +446,12 @@ fn render_text_annotation(
     let opacity = (color[3] as f32) / 255.0;
     let line_height = font_size * 1.28;
     let start_y = pos[1] + font_size * 0.92;
-    let wrapped = wrap_text_lines(content, font_size, max_width);
+    let (wrapped, _) = font.layout(content, font_size, max_width);
+    let family = match font {
+        TextFont::Segoe | TextFont::Bold => &fonts.primary_family,
+        _ => font.label(),
+    };
+    let weight = if font == TextFont::Bold { 700 } else { 400 };
     let mut tspans = String::new();
     for (idx, line) in wrapped.iter().enumerate() {
         let y = start_y + (idx as f32) * line_height;
@@ -492,9 +463,9 @@ fn render_text_annotation(
     }
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
-<text font-family="{family}, sans-serif" font-size="{font_size:.2}" font-weight="400" fill="{hex_color}" fill-opacity="{opacity:.3}">{tspans}</text>
+<text font-family="{family}, sans-serif" font-size="{font_size:.2}" font-weight="{weight}" fill="{hex_color}" fill-opacity="{opacity:.3}">{tspans}</text>
 </svg>"##,
-        family = escape_xml(&fonts.primary_family),
+        family = escape_xml(family),
     );
     let mut opt = usvg::Options {
         font_family: fonts.primary_family.clone(),
@@ -747,6 +718,7 @@ mod tests {
                 radius: 14.0,
             },
             Annotation::Text {
+                font: TextFont::default(),
                 pos: [52.0, 106.0],
                 max_width: 140.0,
                 content: "Čaj – Šuma wrapped line".to_string(),

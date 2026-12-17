@@ -45,7 +45,7 @@ mod imp {
     use super::CapturedDesktop;
     use anyhow::{Context, Result, bail};
     use image::RgbaImage;
-    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, process::Command, ptr};
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM},
         Graphics::Gdi::{
@@ -290,11 +290,27 @@ mod imp {
             if hwnd.is_null() {
                 return false;
             }
+            // Align the client pixels with the desktop, even when the window
+            // manager reserves a one-pixel top edge for a borderless shadow.
+            use windows_sys::Win32::{
+                Foundation::{POINT, RECT},
+                Graphics::Gdi::ClientToScreen,
+                UI::WindowsAndMessaging::GetWindowRect,
+            };
+            let mut outer = RECT::default();
+            let mut origin = POINT::default();
+            let (left, top) = if GetWindowRect(hwnd, &mut outer) != 0
+                && ClientToScreen(hwnd, &mut origin) != 0
+            {
+                (x - (origin.x - outer.left), y - (origin.y - outer.top))
+            } else {
+                (x, y)
+            };
             let ok = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
-                x,
-                y,
+                left,
+                top,
                 w as i32,
                 h as i32,
                 SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
@@ -365,7 +381,76 @@ mod imp {
         }
     }
 
+    // Four nonactivating panes leave a real hole in the desktop. They never
+    // cover the recorded pixels, even for capture APIs that include overlays.
+    pub struct RecordingShade(Vec<HWND>);
+
+    impl RecordingShade {
+        pub fn show(region: crate::annotations::SelectionRect) -> Option<Self> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let (x, y, w, h) = virtual_screen_rect();
+            let right = x + w as i32;
+            let bottom = y + h as i32;
+            let mut shade = Self(Vec::with_capacity(4));
+            use windows_sys::Win32::{
+                Graphics::Gdi::{BLACK_BRUSH, GetStockObject},
+                System::LibraryLoader::GetModuleHandleW,
+            };
+            // STATIC's SS_BLACKRECT follows the Windows theme and can lighten
+            // dark apps. Use a constant black brush with per-window opacity.
+            let name = windows_sys::core::w!("ShutterpaneRecordingShade");
+            let instance = unsafe { GetModuleHandleW(ptr::null()) };
+            static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*REGISTERED.get_or_init(|| unsafe {
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(DefWindowProcW),
+                    hInstance: instance,
+                    hbrBackground: GetStockObject(BLACK_BRUSH),
+                    lpszClassName: name,
+                    ..std::mem::zeroed()
+                }) != 0
+            }) {
+                return None;
+            }
+            for (l, t, r, b) in [
+                (x, y, right, region.y),
+                (x, region.bottom(), right, bottom),
+                (x, region.y, region.x, region.bottom()),
+                (region.right(), region.y, right, region.bottom()),
+            ] {
+                if r <= l || b <= t { continue; }
+                unsafe {
+                    let pane = CreateWindowExW(
+                        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        name, windows_sys::core::w!("Shutterpane Shade"),
+                        WS_POPUP, l, t, r - l, b - t,
+                        ptr::null_mut(), ptr::null_mut(), instance, ptr::null(),
+                    );
+                    if pane.is_null() { return None; }
+                    shade.0.push(pane);
+                    if SetLayeredWindowAttributes(pane, 0, 130, LWA_ALPHA) == 0
+                        || SetWindowPos(pane, HWND_TOPMOST, l, t, r - l, b - t,
+                            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER) == 0
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(shade)
+        }
+    }
+
+    impl Drop for RecordingShade {
+        fn drop(&mut self) {
+            for hwnd in self.0.drain(..) {
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd); }
+            }
+        }
+    }
+
     pub fn open_path(path: &Path) -> Result<()> {
+        anyhow::ensure!(!path.as_os_str().is_empty(), "Missing capture path");
+        let path = std::path::absolute(path)?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let code = unsafe {
             ShellExecuteW(
@@ -385,9 +470,23 @@ mod imp {
         if path.is_dir() {
             return open_path(path);
         }
-        let arg = format!("/select,{}", path.display());
-        Command::new("explorer.exe").arg(arg).spawn()?;
-        Ok(())
+        use windows_sys::Win32::{
+            System::Com::{CoInitialize, CoUninitialize},
+            UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
+        };
+        anyhow::ensure!(path.is_file(), "Cannot find saved file {}", path.display());
+        let file = std::path::absolute(path)?;
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Pass a shell item, never a command-line string containing /select,.
+        let selected = unsafe {
+            let init = CoInitialize(ptr::null());
+            let item = ILCreateFromPathW(wide.as_ptr());
+            let ok = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, ptr::null(), 0) >= 0;
+            if !item.is_null() { ILFree(item); }
+            if init >= 0 { CoUninitialize(); }
+            ok
+        };
+        if selected { Ok(()) } else { open_path(file.parent().context("Missing capture folder")?) }
     }
 }
 
@@ -396,6 +495,11 @@ mod imp {
     use super::CapturedDesktop;
     use anyhow::{Result, bail};
     use std::{path::Path, process::Command};
+
+    pub struct RecordingShade;
+    impl RecordingShade {
+        pub fn show(_: crate::annotations::SelectionRect) -> Option<Self> { None }
+    }
 
     pub fn enable_dpi_awareness() {}
 
@@ -462,6 +566,7 @@ mod imp {
 }
 
 pub use imp::{
+    RecordingShade,
     capture_virtual_desktop, enable_dpi_awareness, exclude_window_from_capture_by_title,
     hide_window_by_title, is_window_visible_by_title, open_path, pin_fullscreen_overlay_window,
     primary_screen_rect, reveal_in_explorer, show_window_by_title, system_dpi_scale,

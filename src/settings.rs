@@ -1,4 +1,4 @@
-use crate::annotations::{HighlightStyle, MaskStyle};
+use crate::annotations::{TextFont, HighlightStyle, MaskStyle};
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ pub struct AppSettings {
     pub capture_delay_secs: u32,
     pub default_color: [u8; 4],
     pub default_stroke: f32,
+    pub text_font: TextFont,
     pub default_font_size: f32,
     pub text_bg_enabled: bool,
     pub text_bg_color: [u8; 4],
@@ -69,6 +70,7 @@ impl Default for AppSettings {
             capture_delay_secs: 0,
             default_color: DEFAULT_COLOR,
             default_stroke: DEFAULT_STROKE,
+            text_font: TextFont::default(),
             default_font_size: DEFAULT_FONT_SIZE,
             text_bg_enabled: true,
             text_bg_color: TEXT_BG,

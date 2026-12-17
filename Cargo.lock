@@ -2241,6 +2241,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "skrifa 0.44.0",
  "windows-sys 0.61.2",
  "winresource",
 ]

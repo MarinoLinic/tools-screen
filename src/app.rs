@@ -194,6 +194,7 @@ impl Drop for HudProcess {
 }
 
 struct ActiveRecording {
+    shade: Option<platform::RecordingShade>,
     session: Option<RecordingSession>,
     hud: Option<HudProcess>,
     elapsed: f64,
@@ -1212,6 +1213,7 @@ fn run_render_review(
                     app.record_source = RecordSource::Area;
                     app.recording = Some(ActiveRecording {
                         session: None,
+                        shade: None,
                         hud: None,
                         elapsed: 14.2,
                         phase: "recording".into(),
@@ -1227,6 +1229,7 @@ fn run_render_review(
                 "hud" => {
                     app.recording = Some(ActiveRecording {
                         session: None,
+                        shade: None,
                         hud: None,
                         elapsed: 14.2,
                         phase: "recording".into(),
@@ -1658,6 +1661,7 @@ impl ShutterpaneApp {
                 }
                 RecorderEvent::State(state) => {
                     rec.stopping = true;
+                    rec.shade = None;
                     rec.phase = state.clone();
                     let label = match state.as_str() {
                         "verifying" => "Checking audio and video…",
@@ -1806,6 +1810,7 @@ impl ShutterpaneApp {
             Ok(session) => {
                 let mut rec = ActiveRecording {
                     session: Some(session),
+                    shade: region.and_then(platform::RecordingShade::show),
                     hud: None,
                     elapsed: 0.0,
                     phase: "preparing".into(),
@@ -1816,7 +1821,10 @@ impl ShutterpaneApp {
                 let hud_pos = recording_hud_position(region);
                 match HudProcess::spawn(hud_pos, &rec.hud_state()) {
                     Ok(hud) => rec.hud = Some(hud),
-                    Err(_) => self.show_hub(ctx), // Keep Stop accessible.
+                    Err(_) => {
+                        rec.shade = None;
+                        self.show_hub(ctx); // Keep Stop accessible.
+                    }
                 }
                 self.recording = Some(rec);
                 self.status = StatusBanner {
@@ -1840,6 +1848,7 @@ impl ShutterpaneApp {
             && !rec.stopping
         {
             rec.stopping = true;
+            rec.shade = None;
             rec.phase = "finalizing".into();
             if let Some(session) = &mut rec.session {
                 session.stop();
@@ -2283,18 +2292,24 @@ impl ShutterpaneApp {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         let mut browse_ss = false;
                         let mut browse_rec = false;
+                        let mut folder_error = None;
                         folder_row(
                             ui,
                             "Screenshots",
                             &self.settings.screenshots_dir,
                             &mut browse_ss,
+                            &mut folder_error,
                         );
                         folder_row(
                             ui,
                             "Recordings",
                             &self.settings.recordings_dir,
                             &mut browse_rec,
+                            &mut folder_error,
                         );
+                        if let Some(error) = folder_error {
+                            self.status = StatusBanner { level: StatusLevel::Error, text: error.to_string() };
+                        }
                         if browse_ss {
                             self.browse_folder(&ctx, false);
                         }
@@ -2378,11 +2393,15 @@ impl ShutterpaneApp {
                             if let Some(img) = copy_item {
                                 let _ = copy_image_to_clipboard(&img);
                             }
-                            if let Some(p) = open_path {
-                                let _ = platform::open_path(&p);
+                            if let Some(p) = open_path
+                                && let Err(error) = platform::open_path(&p)
+                            {
+                                self.status = StatusBanner { level: StatusLevel::Error, text: error.to_string() };
                             }
-                            if let Some(p) = reveal_path {
-                                let _ = platform::reveal_in_explorer(&p);
+                            if let Some(p) = reveal_path
+                                && let Err(error) = platform::reveal_in_explorer(&p)
+                            {
+                                self.status = StatusBanner { level: StatusLevel::Error, text: error.to_string() };
                             }
                         }
                     });
@@ -2652,7 +2671,7 @@ fn hero_button(
     resp.clicked()
 }
 
-fn folder_row(ui: &mut egui::Ui, label: &str, path: &Path, browse_clicked: &mut bool) {
+fn folder_row(ui: &mut egui::Ui, label: &str, path: &Path, browse_clicked: &mut bool, error: &mut Option<anyhow::Error>) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(vec2(86.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
             ui.label(RichText::new(label).size(12.5).color(MUTED));
@@ -2670,8 +2689,9 @@ fn folder_row(ui: &mut egui::Ui, label: &str, path: &Path, browse_clicked: &mut 
             });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Open").clicked() {
-                let _ = std::fs::create_dir_all(path);
-                let _ = platform::open_path(path);
+                *error = std::fs::create_dir_all(path)
+                    .with_context(|| format!("Cannot create {}", path.display()))
+                    .and_then(|_| platform::open_path(path)).err();
             }
             if ui.button("Browse…").clicked() {
                 *browse_clicked = true;

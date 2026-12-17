@@ -301,6 +301,8 @@ pub enum Annotation {
         fill: Option<[u8; 4]>,
     },
     Text {
+        #[serde(default)]
+        font: TextFont,
         pos: [f32; 2],
         max_width: f32,
         content: String,
@@ -375,6 +377,7 @@ impl Annotation {
                 [min[0].max(max[0]), min[1].max(max[1])],
             ),
             Annotation::Text {
+                font,
                 pos,
                 max_width,
                 content,
@@ -392,7 +395,7 @@ impl Annotation {
                 } else {
                     2.0
                 };
-                let (w, h) = text_box_metrics(content, *font_size, *max_width);
+                let (w, h) = font.text_box_metrics(content, *font_size, *max_width);
                 (
                     [pos[0] - pad_x, pos[1] - pad_y],
                     [pos[0] + w + pad_x, pos[1] + h + pad_y],
@@ -592,79 +595,97 @@ impl Annotation {
     }
 }
 
-pub fn estimate_line_width(line: &str, font_size: f32) -> f32 {
-    line.chars()
-        .map(|ch| {
-            let factor = if ch.is_ascii_whitespace() {
-                0.30
-            } else if "ilItfjr.,:;'!|".contains(ch) {
-                0.32
-            } else if "mwMW@#%&".contains(ch) || ch.is_uppercase() {
-                0.68
-            } else {
-                0.54
-            };
-            factor * font_size
-        })
-        .sum()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextFont {
+    #[default]
+    Segoe,
+    Bold,
+    Georgia,
+    Consolas,
 }
 
-pub fn wrap_text_lines(content: &str, font_size: f32, max_width: f32) -> Vec<String> {
-    let pad = (font_size * 0.34).clamp(5.0, 14.0);
-    let limit = (max_width - pad).max(font_size * 2.0);
-    let mut out = Vec::new();
-    for para in content.split('\n') {
-        if para.is_empty() {
-            out.push(String::new());
-            continue;
+impl TextFont {
+    pub const ALL: [Self; 4] = [Self::Segoe, Self::Bold, Self::Georgia, Self::Consolas];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Segoe => "Segoe UI",
+            Self::Bold => "Segoe Bold",
+            Self::Georgia => "Georgia",
+            Self::Consolas => "Consolas",
         }
-        let mut current = String::new();
-        for word in para.split(' ') {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
+    }
+
+    pub fn bytes(self) -> Option<&'static [u8]> {
+        use std::sync::OnceLock;
+        static FONTS: [OnceLock<Option<Vec<u8>>>; 4] = [const { OnceLock::new() }; 4];
+        FONTS[self as usize].get_or_init(|| {
+            let file = match self {
+                Self::Segoe => "segoeui.ttf",
+                Self::Bold => "segoeuib.ttf",
+                Self::Georgia => "georgia.ttf",
+                Self::Consolas => "consola.ttf",
             };
-            if estimate_line_width(&candidate, font_size) <= limit {
-                current = candidate;
-            } else {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
+            let root = std::path::PathBuf::from(std::env::var_os("WINDIR")?);
+            std::fs::read(root.join("Fonts").join(file)).ok()
+        }).as_deref()
+    }
+
+    pub fn available(self) -> Self {
+        if self.bytes().is_some() { self } else { Self::Segoe }
+    }
+
+    pub fn id(self, size: f32) -> egui::FontId {
+        let family = match self.available() {
+            Self::Segoe => egui::FontFamily::Proportional,
+            Self::Consolas => egui::FontFamily::Monospace,
+            other => egui::FontFamily::Name(other.label().into()),
+        };
+        egui::FontId::new(size, family)
+    }
+
+    // Share measured line breaks between the canvas, selection handles and SVG export.
+    pub fn layout(self, content: &str, size: f32, max_width: f32) -> (Vec<String>, f32) {
+        use skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
+        let face = self.available().bytes().and_then(|b| FontRef::new(b).ok());
+        let metrics = face.as_ref().map(|f| (
+            f.charmap(), f.glyph_metrics(Size::new(size), LocationRef::default()),
+        ));
+        let advance = |c: char| metrics.as_ref()
+            .and_then(|(map, widths)| widths.advance_width(map.map(c)?))
+            .unwrap_or(size * 0.6);
+        let limit = (max_width - (size * 0.34).clamp(5.0, 14.0)).max(1.0);
+        let mut lines = Vec::new();
+        let mut widest = 0.0_f32;
+        for paragraph in content.split('\n') {
+            let mut line = String::new();
+            let mut width = 0.0;
+            for word in paragraph.split_inclusive(char::is_whitespace) {
+                let word_width: f32 = word.trim_end().chars().map(advance).sum();
+                if !line.is_empty() && width + word_width > limit && word_width > 0.0 {
+                    lines.push(std::mem::take(&mut line));
+                    width = 0.0;
                 }
-                if estimate_line_width(word, font_size) <= limit {
-                    current = word.to_string();
-                } else {
-                    let mut chunk = String::new();
-                    for ch in word.chars() {
-                        let mut next = chunk.clone();
-                        next.push(ch);
-                        if !chunk.is_empty() && estimate_line_width(&next, font_size) > limit {
-                            out.push(std::mem::take(&mut chunk));
-                        }
-                        chunk.push(ch);
+                for ch in word.chars() {
+                    let step = advance(ch);
+                    if !ch.is_whitespace() && !line.is_empty() && width + step > limit {
+                        lines.push(std::mem::take(&mut line));
+                        width = 0.0;
                     }
-                    current = chunk;
+                    line.push(ch);
+                    width += step;
+                    if !ch.is_whitespace() { widest = widest.max(width); }
                 }
             }
+            lines.push(line);
         }
-        out.push(current);
+        (lines, widest)
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
 
-pub fn text_box_metrics(content: &str, font_size: f32, max_width: f32) -> (f32, f32) {
-    let lines = wrap_text_lines(content, font_size, max_width);
-    let limit = max_width.max(font_size * 2.0);
-    let max_line_w = lines
-        .iter()
-        .map(|l| estimate_line_width(l, font_size))
-        .fold(font_size * 1.4, f32::max);
-    let width = max_line_w.min(limit) + 4.0;
-    let height = (lines.len().max(1) as f32) * font_size * 1.28 + 2.0;
-    (width, height)
+    fn text_box_metrics(self, content: &str, size: f32, max_width: f32) -> (f32, f32) {
+        let (lines, width) = self.layout(content, size, max_width);
+        (width.max(size * 1.4) + 4.0, lines.len() as f32 * size * 1.28 + 2.0)
+    }
 }
 
 pub fn snap_endpoint(start: [f32; 2], end: [f32; 2], aspect_square: bool) -> [f32; 2] {
@@ -805,6 +826,19 @@ impl AnnotationDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_wrapping_keeps_spaces_blank_lines_and_long_unicode_words() {
+        for font in TextFont::ALL {
+            let word = "Šifra0123456789Čć";
+            let (lines, width) = font.layout(word, 20.0, 76.0);
+            assert!(lines.len() > 1);
+            assert_eq!(lines.concat(), word);
+            assert!(width <= 76.0);
+            let (lines, _) = font.layout("  a  b\n\nc", 20.0, 400.0);
+            assert_eq!(lines, ["  a  b", "", "c"]);
+        }
+    }
 
     #[test]
     fn selection_clamp_move_and_all_eight_handles() {
